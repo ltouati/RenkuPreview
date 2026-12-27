@@ -617,13 +617,13 @@ impl Render for PreviewView {
                         }
                         this.ensure_active_rendered();
                     }))
-                    .child(self.toolbar_btn("btn-rot-l", "↺", false, pal, cx, |this| {
+                    .child(self.toolbar_btn("btn-rot-l", "Rot L", false, pal, cx, |this| {
                         if let Some(rt) = this.tabs.get_mut(this.active_tab) {
                             rt.tab.rotate_current(-90);
                         }
                         this.ensure_active_rendered();
                     }))
-                    .child(self.toolbar_btn("btn-rot-r", "↻", false, pal, cx, |this| {
+                    .child(self.toolbar_btn("btn-rot-r", "Rot R", false, pal, cx, |this| {
                         if let Some(rt) = this.tabs.get_mut(this.active_tab) {
                             rt.tab.rotate_current(90);
                         }
