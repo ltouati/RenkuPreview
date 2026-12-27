@@ -1,0 +1,27 @@
+name			renku_preview
+version			@VERSION@-1
+architecture	x86_64
+summary			"Apercu-class PDF and Image Viewer with Markup for RenkuOS"
+description		"RenkuPreview is a native GPUI multi-tab PDF and image viewer for RenkuOS featuring pure-Rust hayro PDF rendering, thumbnail & outline sidebar, single/two-page view, zoom, Markup annotation toolbar with redaction burn-in, live image exposure/contrast/saturation adjustments, page rotation & organization, atomic PNG export, and .catkeys localization."
+packager		"RenkuOS Contributors <contributors@renkuos.org>"
+vendor			"RenkuOS"
+licenses {
+	"MIT"
+}
+copyrights {
+	"2026 RenkuOS Contributors"
+}
+provides {
+	renku_preview = @VERSION@
+	app:renkupreview = @VERSION@
+	cmd:renku_preview = @VERSION@
+}
+requires {
+	haiku
+}
+urls {
+	"https://github.com/ltouati/RenkuPreview"
+}
+source-urls {
+	"https://github.com/ltouati/RenkuPreview"
+}

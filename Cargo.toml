@@ -1,0 +1,19 @@
+[package]
+name = "renku-preview"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Apercu-class PDF & Image Viewer with Markup and Page Organization for RenkuOS"
+
+[[bin]]
+name = "renku-preview"
+path = "src/main.rs"
+
+[dependencies]
+gpui = { version = "0.3.0", default-features = false }
+gpui-renku = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+hayro = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp"] }
+renku-kit = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+renku-window = { git = "https://github.com/ltouati/renku-gpui", branch = "main" }
+smallvec = "1.15"
