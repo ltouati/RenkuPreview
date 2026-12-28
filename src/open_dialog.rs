@@ -81,6 +81,58 @@ pub fn show_native_open_dialog() -> Result<Vec<PathBuf>, String> {
     Ok(parse_filepanel_output(&buf))
 }
 
+/// Open Haiku's native Save `BFilePanel` via `/boot/system/bin/filepanel -s`.
+/// Returns `Ok(None)` if cancelled.
+pub fn show_native_save_dialog(default_name: &str) -> Result<Option<PathBuf>, String> {
+    let bin = Path::new(FILEPANEL_BIN);
+    if !bin.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err("Native file panel (/boot/system/bin/filepanel) is unavailable".into());
+    }
+    let safe_name: String = default_name
+        .chars()
+        .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
+        .take(128)
+        .collect();
+    let mut cmd = Command::new(bin);
+    cmd.arg("-s")
+        .arg("-t")
+        .arg("Export PNG")
+        .arg("-n")
+        .arg(if safe_name.is_empty() {
+            "export.png"
+        } else {
+            &safe_name
+        })
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+        && !home.starts_with('-')
+        && Path::new(&home).is_absolute()
+    {
+        let desktop = PathBuf::from(format!("{home}/Desktop"));
+        if desktop.is_dir() {
+            cmd.arg("-d").arg(&desktop);
+        } else if Path::new(&home).is_dir() {
+            cmd.arg("-d").arg(&home);
+        }
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to launch save panel: {e}"))?;
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout
+            .take((MAX_DIALOG_OUTPUT_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf);
+    }
+    let _ = child.wait();
+    Ok(parse_filepanel_output(&buf).into_iter().next())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

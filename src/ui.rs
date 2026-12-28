@@ -14,7 +14,7 @@ use renku_preview::document::{
 };
 use renku_preview::i18n::Catalog;
 use renku_preview::markup::{Annotation, AnnotationKind};
-use renku_preview::open_dialog::show_native_open_dialog;
+use renku_preview::open_dialog::{show_native_open_dialog, show_native_save_dialog};
 use renku_preview::render::{
     MAX_FILE_BYTES, RasterPage, decode_raster_image, pdf_page_count, read_regular_bounded,
     render_pdf_page,
@@ -296,7 +296,7 @@ impl PreviewView {
         self.toast = Some((msg.into(), Instant::now()));
     }
 
-    fn export_current_page(&mut self) {
+    fn export_current_page(&mut self, cx: &mut Context<Self>) {
         let Some(rt) = self.tabs.get(self.active_tab) else {
             return;
         };
@@ -304,6 +304,10 @@ impl PreviewView {
             return;
         };
         let src_idx = slot.source_index;
+        let rot = slot.rotation_deg;
+        let adjustments = rt.tab.adjustments;
+        let annotations = rt.tab.annotations.clone();
+        let default_name = format!("preview-page-{}.png", rt.tab.current_page + 1);
         let raster = if let Some(existing) = rt.raster_pages.get(&src_idx) {
             Some(existing.clone())
         } else if let Some(ref pdf) = rt.pdf_bytes {
@@ -315,27 +319,31 @@ impl PreviewView {
             self.set_toast("No page raster available to export");
             return;
         };
-        let Ok(home) = std::env::var("HOME") else {
-            self.set_toast("Export skipped: HOME is not set");
-            return;
-        };
-        if home.is_empty() {
-            self.set_toast("Export skipped: HOME is empty");
-            return;
-        }
-        let desktop = PathBuf::from(format!("{home}/Desktop"));
-        let out = desktop.join(format!("renku-preview-page-{}.png", rt.tab.current_page + 1));
-        match rp.export_to_file(
-            &out,
-            ExportFormat::Png,
-            &rt.tab.adjustments,
-            src_idx,
-            &rt.tab.annotations,
-            slot.rotation_deg,
-        ) {
-            Ok(()) => self.set_toast(format!("Exported PNG to {}", out.display())),
-            Err(e) => self.set_toast(format!("Export failed: {e}")),
-        }
+        cx.spawn(async move |this, cx| {
+            let chosen = cx
+                .background_executor()
+                .spawn(async move { show_native_save_dialog(&default_name) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match chosen {
+                    Ok(Some(out)) => match rp.export_to_file(
+                        &out,
+                        ExportFormat::Png,
+                        &adjustments,
+                        src_idx,
+                        &annotations,
+                        rot,
+                    ) {
+                        Ok(()) => view.set_toast(format!("Exported to {}", out.display())),
+                        Err(e) => view.set_toast(format!("Export failed: {e}")),
+                    },
+                    Ok(None) => {}
+                    Err(e) => view.set_toast(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn add_sample_markup_on_current_page(&mut self) {
@@ -566,8 +574,18 @@ impl Render for PreviewView {
                     .bg(if active { pal.accent } else { pal.surface })
             }));
 
-        // Main Toolbar
-        let toolbar = div()
+        let has_doc = !self.tabs.is_empty();
+        let doc_summary = self.tabs.get(self.active_tab).map(|rt| {
+            if rt.tab.is_pdf {
+                format!("PDF • {} page(s)", rt.tab.page_count())
+            } else {
+                "Image".to_string()
+            }
+        });
+
+        // Main Toolbar: hide document-only controls when no document is open so
+        // the empty-state Open File... button is the single primary action.
+        let mut toolbar = div()
             .w_full()
             .h(px(44.0))
             .px(px(12.0))
@@ -576,107 +594,123 @@ impl Render for PreviewView {
             .border_color(rgb(pal.border))
             .flex()
             .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("btn-open")
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(rgb(pal.accent))
-                            .text_xs()
-                            .text_color(rgb(0xFFFFFF))
-                            .bg(rgb(pal.accent))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_file_dialog(cx);
-                                cx.notify();
-                            }))
-                            .child(self.catalog.tr("Open…").to_string()),
-                    )
-                    .child(self.toolbar_btn("btn-sidebar", self.catalog.tr("Sidebar"), self.sidebar_open, pal, cx, |this| {
-                        this.sidebar_open = !this.sidebar_open;
-                    }))
-                    .child(self.toolbar_btn("btn-viewmode", if view_mode == ViewMode::TwoPage { "2-Up" } else { "1-Up" }, view_mode == ViewMode::TwoPage, pal, cx, |this| {
-                        if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                            rt.tab.view_mode = if rt.tab.view_mode == ViewMode::SinglePage {
-                                ViewMode::TwoPage
-                            } else {
-                                ViewMode::SinglePage
-                            };
-                        }
-                        this.ensure_active_rendered();
-                    }))
-                    .child(self.toolbar_btn("btn-rot-l", "Rot L", false, pal, cx, |this| {
-                        if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                            rt.tab.rotate_current(-90);
-                        }
-                        this.ensure_active_rendered();
-                    }))
-                    .child(self.toolbar_btn("btn-rot-r", "Rot R", false, pal, cx, |this| {
-                        if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                            rt.tab.rotate_current(90);
-                        }
-                        this.ensure_active_rendered();
-                    })),
-            )
-            // Center Zoom controls
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(self.toolbar_btn("btn-zout", "−", false, pal, cx, |this| {
-                        if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                            rt.tab.zoom_out();
-                        }
-                        this.ensure_active_rendered();
-                    }))
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .text_xs()
-                            .text_color(rgb(pal.text))
-                            .child(format!("{zoom_pct}%")),
-                    )
-                    .child(self.toolbar_btn("btn-zin", "+", false, pal, cx, |this| {
-                        if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                            rt.tab.zoom_in();
-                        }
-                        this.ensure_active_rendered();
-                    }))
-                    .child(self.toolbar_btn("btn-zfit", self.catalog.tr("Fit"), false, pal, cx, |this| {
-                        if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                            rt.tab.set_zoom(1.0);
-                        }
-                        this.ensure_active_rendered();
-                    })),
-            )
-            // Right Markup / Adjust / Search / Export
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(self.toolbar_btn("btn-markup", self.catalog.tr("Markup"), self.markup_open, pal, cx, |this| {
-                        this.markup_open = !this.markup_open;
-                    }))
-                    .child(self.toolbar_btn("btn-adjust", self.catalog.tr("Adjust"), self.adjust_open, pal, cx, |this| {
-                        this.adjust_open = !this.adjust_open;
-                    }))
-                    .child(self.toolbar_btn("btn-search", self.catalog.tr("Search"), self.search_open, pal, cx, |this| {
-                        this.search_open = !this.search_open;
-                    }))
-                    .child(self.toolbar_btn("btn-export", self.catalog.tr("Export PNG"), false, pal, cx, |this| {
-                        this.export_current_page();
-                    })),
-            );
+            .justify_between();
+
+        let mut left_group = div().flex().items_center().gap(px(6.0)).child(
+            div()
+                .id("btn-open")
+                .px(px(9.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .border_1()
+                .border_color(rgb(if has_doc { pal.accent } else { pal.border }))
+                .text_xs()
+                .text_color(rgb(if has_doc { 0xFFFFFF } else { pal.text }))
+                .bg(rgb(if has_doc { pal.accent } else { pal.surface }))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_file_dialog(cx);
+                    cx.notify();
+                }))
+                .child(self.catalog.tr("Open…").to_string()),
+        );
+        if has_doc {
+            left_group = left_group
+                .child(self.toolbar_btn("btn-sidebar", self.catalog.tr("Sidebar"), self.sidebar_open, pal, cx, |this| {
+                    this.sidebar_open = !this.sidebar_open;
+                }))
+                .child(self.toolbar_btn("btn-viewmode", if view_mode == ViewMode::TwoPage { "Two Pages" } else { "Single Page" }, view_mode == ViewMode::TwoPage, pal, cx, |this| {
+                    if let Some(rt) = this.tabs.get_mut(this.active_tab) {
+                        rt.tab.view_mode = if rt.tab.view_mode == ViewMode::SinglePage {
+                            ViewMode::TwoPage
+                        } else {
+                            ViewMode::SinglePage
+                        };
+                    }
+                    this.ensure_active_rendered();
+                }))
+                .child(self.toolbar_btn("btn-rot-l", "Rotate Left", false, pal, cx, |this| {
+                    if let Some(rt) = this.tabs.get_mut(this.active_tab) {
+                        rt.tab.rotate_current(-90);
+                    }
+                    this.ensure_active_rendered();
+                }))
+                .child(self.toolbar_btn("btn-rot-r", "Rotate Right", false, pal, cx, |this| {
+                    if let Some(rt) = this.tabs.get_mut(this.active_tab) {
+                        rt.tab.rotate_current(90);
+                    }
+                    this.ensure_active_rendered();
+                }));
+        }
+        toolbar = toolbar.child(left_group);
+
+        if has_doc {
+            toolbar = toolbar
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(self.toolbar_btn("btn-zout", "−", false, pal, cx, |this| {
+                            if let Some(rt) = this.tabs.get_mut(this.active_tab) {
+                                rt.tab.zoom_out();
+                            }
+                            this.ensure_active_rendered();
+                        }))
+                        .child(
+                            div()
+                                .px(px(8.0))
+                                .text_xs()
+                                .text_color(rgb(pal.text))
+                                .child(format!("{zoom_pct}%")),
+                        )
+                        .child(self.toolbar_btn("btn-zin", "+", false, pal, cx, |this| {
+                            if let Some(rt) = this.tabs.get_mut(this.active_tab) {
+                                rt.tab.zoom_in();
+                            }
+                            this.ensure_active_rendered();
+                        }))
+                        .child(self.toolbar_btn("btn-zfit", self.catalog.tr("Fit"), false, pal, cx, |this| {
+                            if let Some(rt) = this.tabs.get_mut(this.active_tab) {
+                                rt.tab.set_zoom(1.0);
+                            }
+                            this.ensure_active_rendered();
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(self.toolbar_btn("btn-markup", self.catalog.tr("Markup"), self.markup_open, pal, cx, |this| {
+                            this.markup_open = !this.markup_open;
+                        }))
+                        .child(self.toolbar_btn("btn-adjust", self.catalog.tr("Adjust"), self.adjust_open, pal, cx, |this| {
+                            this.adjust_open = !this.adjust_open;
+                        }))
+                        .child(self.toolbar_btn("btn-search", self.catalog.tr("Search"), self.search_open, pal, cx, |this| {
+                            this.search_open = !this.search_open;
+                        }))
+                        .child(
+                            div()
+                                .id("btn-export")
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(rgb(pal.border))
+                                .bg(rgb(pal.surface))
+                                .text_xs()
+                                .text_color(rgb(pal.text))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_current_page(cx);
+                                    cx.notify();
+                                }))
+                                .child(self.catalog.tr("Export PNG").to_string()),
+                        ),
+                );
+        }
 
         // Animated Collapsible Markup Toolbar
         let markup_bar = self.markup_open.then(|| {
@@ -1007,7 +1041,6 @@ impl Render for PreviewView {
             }
         }
 
-        let has_doc = !self.tabs.is_empty();
         let status_msg = self
             .toast
             .as_ref()
@@ -1128,7 +1161,7 @@ impl Render for PreviewView {
                     .text_xs()
                     .text_color(rgb(pal.muted))
                     .child(status_msg)
-                    .child("Preview"),
+                    .child(doc_summary.unwrap_or_default()),
             )
     }
 }
