@@ -163,6 +163,8 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           PACKAGE_TOOL: /usr/bin/package
+          HAIKU_SYSROOT: /tools/cross-tools-x86_64/sysroot
+          CXX_x86_64_unknown_haiku: /tools/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++
         run: |
           set -euo pipefail
           mkdir -p /boot && ln -sfn /system /boot/system

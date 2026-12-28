@@ -51,10 +51,32 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR/apps" "$STAGE_DIR/bin" "$STAGE_DIR/data/licenses" \
   "$STAGE_DIR/data/deskbar/menu/Applications" \
+  "$STAGE_DIR/boot/post-install" \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Preview" "$OUT_DIR"
 
 cp "$BINARY" "$STAGE_DIR/apps/Preview"
 chmod 0755 "$STAGE_DIR/apps/Preview"
+
+# Cross-compile lightweight Haiku MIME registration helper (`BMimeType::SetPreferredApp`)
+CROSS_CXX="${CXX_x86_64_unknown_haiku:-$HAIKU_BUILD/cross-tools-x86_64/bin/x86_64-unknown-haiku-g++}"
+SYSROOT="${HAIKU_SYSROOT:-$HAIKU_BUILD/cross-tools-x86_64/sysroot}"
+if [[ -x "$CROSS_CXX" ]]; then
+  INC="$SYSROOT/boot/system/develop/headers"
+  LIB_FLAGS=("-L$SYSROOT/boot/system/develop/lib")
+  [[ -d "$SYSROOT/boot/system/lib" ]] && LIB_FLAGS+=("-L$SYSROOT/boot/system/lib" "-Wl,-rpath-link,$SYSROOT/boot/system/lib")
+  [[ -d "/system/develop/lib" ]] && LIB_FLAGS+=("-L/system/develop/lib")
+  [[ -d "/system/lib" ]] && LIB_FLAGS+=("-L/system/lib" "-Wl,-rpath-link,/system/lib")
+  "$CROSS_CXX" --sysroot="$SYSROOT" -O2 -Wall -Wextra -Werror -fno-exceptions \
+    -I"$INC" -I"$INC/os" -I"$INC/os/app" -I"$INC/os/storage" -I"$INC/os/support" \
+    "$ROOT_DIR/packaging/register_mime.cpp" \
+    "${LIB_FLAGS[@]}" -lbe -lroot \
+    -o "$STAGE_DIR/bin/renku-preview-register-mime"
+  chmod 0755 "$STAGE_DIR/bin/renku-preview-register-mime"
+fi
+
+cp "$ROOT_DIR/packaging/renku_preview_post_install.sh" \
+  "$STAGE_DIR/boot/post-install/renku_preview_post_install.sh"
+chmod 0755 "$STAGE_DIR/boot/post-install/renku_preview_post_install.sh"
 
 RC_TOOL="${RC_TOOL:-$TOOLS_DIR/rc/rc}"; [[ -x "$RC_TOOL" ]] || RC_TOOL="$(command -v rc 2>/dev/null || true)"
 XRES_TOOL="${XRES_TOOL:-$TOOLS_DIR/xres}"; [[ -x "$XRES_TOOL" ]] || XRES_TOOL="$(command -v xres 2>/dev/null || true)"

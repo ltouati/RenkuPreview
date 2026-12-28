@@ -1,5 +1,5 @@
 resource app_signature "application/x-vnd.RenkuOS-Preview";
-resource app_flags B_MULTIPLE_LAUNCH;
+resource app_flags B_MULTIPLE_LAUNCH | B_ARGV_ONLY;
 resource app_version {
 	major  = 0,
 	middle = 1,
@@ -8,6 +8,16 @@ resource app_version {
 	internal = 0,
 	short_info = "Preview",
 	long_info = "Apercu-Class PDF & Image Viewer"
+};
+
+resource file_types message {
+	"types" = "application/pdf",
+	"types" = "image/png",
+	"types" = "image/jpeg",
+	"types" = "image/webp",
+	"types" = "image/gif",
+	"types" = "image/bmp",
+	"types" = "image/x-ms-bmp"
 };
 
 resource vector_icon {
