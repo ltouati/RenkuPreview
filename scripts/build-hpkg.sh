@@ -50,16 +50,18 @@ STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 mkdir -p "$STAGE_DIR/apps" "$STAGE_DIR/bin" "$STAGE_DIR/data/licenses" \
+  "$STAGE_DIR/data/deskbar/menu/Applications" \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Preview" "$OUT_DIR"
 
-cp "$BINARY" "$STAGE_DIR/apps/RenkuPreview"
-chmod 0755 "$STAGE_DIR/apps/RenkuPreview"
+cp "$BINARY" "$STAGE_DIR/apps/Preview"
+chmod 0755 "$STAGE_DIR/apps/Preview"
 
-python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/RenkuPreview" "$ROOT_DIR/packaging/RenkuPreview.rdef"
-python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/RenkuPreview" \
+python3 "$ROOT_DIR/scripts/embed-rdef.py" "$STAGE_DIR/apps/Preview" "$ROOT_DIR/packaging/RenkuPreview.rdef"
+python3 "$ROOT_DIR/scripts/embed-rdef.py" --verify "$STAGE_DIR/apps/Preview" \
   "application/x-vnd.RenkuOS-Preview" "$ROOT_DIR/packaging/RenkuPreview.rdef"
 
-ln -sf "../apps/RenkuPreview" "$STAGE_DIR/bin/renku-preview"
+ln -sf "../apps/Preview" "$STAGE_DIR/bin/renku-preview"
+ln -sf "../../../../apps/Preview" "$STAGE_DIR/data/deskbar/menu/Applications/Preview"
 cp "$ROOT_DIR/LICENSE" "$STAGE_DIR/data/licenses/MIT"
 cp "$ROOT_DIR"/data/catalogs/*.catkeys \
   "$STAGE_DIR/data/locale/catalogs/application/x-vnd.RenkuOS-Preview/"
@@ -70,8 +72,9 @@ rm -f "$HPKG_PATH"
 "$PACKAGE_TOOL" create -C "$STAGE_DIR" "$HPKG_PATH"
 PKG_PATHS="$("$PACKAGE_TOOL" list -p "$HPKG_PATH")"
 for required in \
-  "apps/RenkuPreview" \
+  "apps/Preview" \
   "bin/renku-preview" \
+  "data/deskbar/menu/Applications/Preview" \
   "data/licenses/MIT" \
   "data/locale/catalogs/application/x-vnd.RenkuOS-Preview/en.catkeys"; do
   if ! grep -Fxq "$required" <<<"$PKG_PATHS"; then

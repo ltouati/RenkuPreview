@@ -1128,7 +1128,7 @@ impl Render for PreviewView {
                     .text_xs()
                     .text_color(rgb(pal.muted))
                     .child(status_msg)
-                    .child("RenkuPreview • Aperçu-Class PDF & Image Viewer"),
+                    .child("Preview"),
             )
     }
 }
