@@ -93,8 +93,9 @@ impl PreviewView {
             toast: None,
         };
         if view.tabs.is_empty() {
-            // Opened without a file: immediately show the native Open File dialog.
-            view.open_file_dialog(cx);
+            // Wait briefly for the main window to activate before presenting
+            // the native Open File dialog so the panel appears cleanly in front.
+            view.open_file_dialog_delayed(Duration::from_millis(300), cx);
         } else {
             view.ensure_active_rendered();
         }
@@ -102,11 +103,18 @@ impl PreviewView {
     }
 
     fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
+        self.open_file_dialog_delayed(Duration::ZERO, cx);
+    }
+
+    fn open_file_dialog_delayed(&mut self, delay: Duration, cx: &mut Context<Self>) {
         if self.dialog_open {
             return;
         }
         self.dialog_open = true;
         cx.spawn(async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
             let result = cx
                 .background_executor()
                 .spawn(async { show_native_open_dialog() })
