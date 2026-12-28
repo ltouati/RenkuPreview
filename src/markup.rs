@@ -59,6 +59,88 @@ pub struct Annotation {
     pub text: String,
 }
 
+/// Transform a normalized point `(x, y)` in `[0..1]²` from canonical source-page
+/// space into post-flip, post-rotation view space (matching `flipped()` then `rotated()`).
+fn source_to_view_point(x: f32, y: f32, flip_h: bool, flip_v: bool, rotation_deg: u16) -> (f32, f32) {
+    let fx = if flip_h { 1.0 - x } else { x };
+    let fy = if flip_v { 1.0 - y } else { y };
+    match rotation_deg % 360 {
+        90 => (1.0 - fy, fx),
+        180 => (1.0 - fx, 1.0 - fy),
+        270 => (fy, 1.0 - fx),
+        _ => (fx, fy),
+    }
+}
+
+/// Transform a normalized point `(x, y)` in `[0..1]²` from post-flip, post-rotation
+/// view space back into canonical un-flipped, un-rotated source-page space.
+fn view_to_source_point(x: f32, y: f32, flip_h: bool, flip_v: bool, rotation_deg: u16) -> (f32, f32) {
+    let (rx, ry) = match rotation_deg % 360 {
+        90 => (y, 1.0 - x),
+        180 => (1.0 - x, 1.0 - y),
+        270 => (1.0 - y, x),
+        _ => (x, y),
+    };
+    let sx = if flip_h { 1.0 - rx } else { rx };
+    let sy = if flip_v { 1.0 - ry } else { ry };
+    (sx, sy)
+}
+
+fn transform_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    f: impl Fn(f32, f32) -> (f32, f32),
+) -> (f32, f32, f32, f32) {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let x0 = x.min(x + w).clamp(0.0, 1.0);
+    let x1 = x.max(x + w).clamp(0.0, 1.0);
+    let y0 = y.min(y + h).clamp(0.0, 1.0);
+    let y1 = y.max(y + h).clamp(0.0, 1.0);
+    let (ax, ay) = f(x0, y0);
+    let (bx, by) = f(x1, y1);
+    let nx0 = ax.min(bx).clamp(0.0, 1.0);
+    let nx1 = ax.max(bx).clamp(0.0, 1.0);
+    let ny0 = ay.min(by).clamp(0.0, 1.0);
+    let ny1 = ay.max(by).clamp(0.0, 1.0);
+    (nx0, ny0, nx1 - nx0, ny1 - ny0)
+}
+
+/// Map a normalized annotation rect from canonical source-page coordinates into
+/// displayed view coordinates after `(flip_h, flip_v, rotation_deg)`.
+pub fn source_to_view_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    flip_h: bool,
+    flip_v: bool,
+    rotation_deg: u16,
+) -> (f32, f32, f32, f32) {
+    transform_rect(x, y, w, h, |px, py| {
+        source_to_view_point(px, py, flip_h, flip_v, rotation_deg)
+    })
+}
+
+/// Map a normalized annotation rect from displayed view coordinates back into
+/// canonical un-flipped, un-rotated source-page coordinates.
+pub fn view_to_source_rect(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    flip_h: bool,
+    flip_v: bool,
+    rotation_deg: u16,
+) -> (f32, f32, f32, f32) {
+    transform_rect(x, y, w, h, |px, py| {
+        view_to_source_point(px, py, flip_h, flip_v, rotation_deg)
+    })
+}
+
 /// Permanently burn redaction rectangles into an RGBA8 pixel buffer (solid opaque black)
 /// so exported/saved documents never leak underlying pixels.
 pub fn burn_redactions_rgba(
@@ -178,10 +260,10 @@ pub fn burn_visible_annotations_rgba(
                     AnnotationKind::Highlight
                         | AnnotationKind::Underline
                         | AnnotationKind::Strikethrough
-                ) && (x < x0 + border
-                    || x + border >= x1
-                    || y < y0 + border
-                    || y + border >= y1);
+                ) && (x < x0.saturating_add(border)
+                    || x.saturating_add(border) >= x1
+                    || y < y0.saturating_add(border)
+                    || y.saturating_add(border) >= y1);
                 let a = if on_border { 0.90 } else { alpha };
                 let inv = 1.0 - a;
                 let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
@@ -241,5 +323,24 @@ mod tests {
         assert_eq!(buf[inside], 255);
         assert!(buf[inside + 2] < 210); // yellow highlight reduces blue channel
         assert_eq!(&buf[0..4], &[255, 255, 255, 255]); // outside stays white
+    }
+
+    #[test]
+    fn dihedral_rect_transforms_roundtrip_across_all_sixteen_orientations() {
+        let orig = (0.12_f32, 0.25_f32, 0.30_f32, 0.18_f32);
+        for &rot in &[0u16, 90, 180, 270] {
+            for &fh in &[false, true] {
+                for &fv in &[false, true] {
+                    let (vx, vy, vw, vh) =
+                        source_to_view_rect(orig.0, orig.1, orig.2, orig.3, fh, fv, rot);
+                    let (sx, sy, sw, sh) =
+                        view_to_source_rect(vx, vy, vw, vh, fh, fv, rot);
+                    assert!((sx - orig.0).abs() < 1e-5, "rot={rot} fh={fh} fv={fv}");
+                    assert!((sy - orig.1).abs() < 1e-5, "rot={rot} fh={fh} fv={fv}");
+                    assert!((sw - orig.2).abs() < 1e-5, "rot={rot} fh={fh} fv={fv}");
+                    assert!((sh - orig.3).abs() < 1e-5, "rot={rot} fh={fh} fv={fv}");
+                }
+            }
+        }
     }
 }

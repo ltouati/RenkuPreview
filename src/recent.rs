@@ -3,21 +3,21 @@
 
 #![forbid(unsafe_code)]
 
-use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use renku_kit::{atomic_write_private, read_bounded_file_nofollow, user_home_dir};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 
 /// Maximum number of recent documents tracked and displayed in File -> Open Recent.
 pub const MAX_RECENT_DOCS: usize = 10;
 
 /// Maximum settings file size read on startup (64 KiB).
-const MAX_RECENT_FILE_BYTES: u64 = 64 * 1024;
+const MAX_RECENT_FILE_BYTES: usize = 64 * 1024;
 
 /// Maximum UTF-8 characters shown per recent menu item before ellipsis truncation.
 const MAX_LABEL_CHARS: usize = 42;
 
 /// Most-recently-used list of up to [`MAX_RECENT_DOCS`] opened document paths,
-/// persisted as newline-delimited UTF-8 paths in Haiku/RenkuOS user settings.
+/// persisted privately (`0600`, atomic `O_EXCL | O_NOFOLLOW` write) in user settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecentDocuments {
     paths: Vec<PathBuf>,
@@ -36,27 +36,31 @@ impl RecentDocuments {
         self.paths.is_empty()
     }
 
-    /// Returns the default platform persistence file path.
+    /// Returns the default platform persistence file path using hardened home discovery.
     pub fn default_storage_path() -> Option<PathBuf> {
         #[cfg(target_os = "haiku")]
         {
-            Some(PathBuf::from(
-                "/boot/home/config/settings/RenkuPreview/recent_documents.txt",
-            ))
+            Some(
+                user_home_dir("/boot/home")
+                    .join("config")
+                    .join("settings")
+                    .join("RenkuPreview")
+                    .join("recent_documents.txt"),
+            )
         }
         #[cfg(not(target_os = "haiku"))]
         {
-            std::env::var_os("HOME").map(|h| {
-                PathBuf::from(h)
+            Some(
+                user_home_dir("/tmp")
                     .join(".config")
                     .join("renku-preview")
-                    .join("recent_documents.txt")
-            })
+                    .join("recent_documents.txt"),
+            )
         }
     }
 
     /// Loads recent documents from the default settings path, returning an empty
-    /// list if the file does not yet exist or cannot be read.
+    /// list if the file does not yet exist, is a symlink/FIFO, or cannot be read.
     pub fn load_default() -> Self {
         Self::default_storage_path()
             .map(|p| Self::load_from_file(&p))
@@ -97,19 +101,12 @@ impl RecentDocuments {
         self.paths.clear();
     }
 
-    /// Loads up to [`MAX_RECENT_DOCS`] unique valid paths from `file_path`.
+    /// Loads up to [`MAX_RECENT_DOCS`] unique valid absolute paths from `file_path`,
+    /// refusing symlinks, FIFOs, and oversized files via `read_bounded_file_nofollow`.
     pub fn load_from_file(file_path: &Path) -> Self {
-        let Ok(file) = fs::File::open(file_path) else {
+        let Ok(raw) = read_bounded_file_nofollow(file_path, MAX_RECENT_FILE_BYTES) else {
             return Self::new();
         };
-        let mut raw = String::new();
-        if file
-            .take(MAX_RECENT_FILE_BYTES)
-            .read_to_string(&mut raw)
-            .is_err()
-        {
-            return Self::new();
-        }
         let mut out = Self::new();
         for line in raw.lines() {
             let trimmed = line.trim();
@@ -127,11 +124,9 @@ impl RecentDocuments {
         out
     }
 
-    /// Atomically writes recent document paths to `file_path`.
+    /// Atomically and privately (`0600`, `O_CREAT | O_EXCL | O_NOFOLLOW`) writes
+    /// recent document paths to `file_path`.
     pub fn save_to_file(&self, file_path: &Path) -> Result<(), String> {
-        if let Some(parent) = file_path.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
-        }
         let mut content = String::new();
         for p in self.paths.iter().take(MAX_RECENT_DOCS) {
             if let Some(s) = p.to_str()
@@ -141,26 +136,7 @@ impl RecentDocuments {
                 content.push('\n');
             }
         }
-        let tmp_name = format!(
-            ".{}.tmp",
-            file_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("recent")
-        );
-        let tmp_path = file_path.with_file_name(tmp_name);
-        {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .create(true)
-                .truncate(true)
-                .open(&tmp_path)
-                .map_err(|e| format!("open temp: {e}"))?;
-            f.write_all(content.as_bytes())
-                .map_err(|e| format!("write temp: {e}"))?;
-            f.sync_all().map_err(|e| format!("sync temp: {e}"))?;
-        }
-        fs::rename(&tmp_path, file_path).map_err(|e| format!("rename temp: {e}"))
+        atomic_write_private(file_path, content.as_bytes())
     }
 
     /// Returns human-friendly menu labels for all recent entries, disambiguating
@@ -201,7 +177,14 @@ fn normalize_path(path: PathBuf) -> PathBuf {
 }
 
 fn is_valid_recent_line(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 4096 && !s.chars().any(|c| c.is_control())
+    if s.is_empty() || s.len() > 4096 || s.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let p = Path::new(s);
+    p.is_absolute()
+        && !p
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
 }
 
 fn file_basename(path: &Path) -> String {
@@ -272,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn saves_and_loads_recent_documents_atomically_ignoring_bad_lines() {
+    fn saves_and_loads_atomically_rejecting_relative_traversal_and_symlinks() {
         let dir = std::env::temp_dir().join(format!(
             "renku_preview_recent_test_{}",
             std::process::id()
@@ -283,12 +266,21 @@ mod tests {
         let mut recent = RecentDocuments::new();
         recent.record(PathBuf::from("/a/first.pdf"));
         recent.record(PathBuf::from("/b/second.jpg"));
-        recent.record(PathBuf::from("/bad/with\nnewline.pdf")); // rejected
+        recent.record(PathBuf::from("/bad/with\nnewline.pdf")); // control char rejected
+        recent.record(PathBuf::from("relative/doc.pdf")); // relative rejected
+        recent.record(PathBuf::from("/a/../etc/passwd")); // parent dir rejected
         assert_eq!(recent.entries().len(), 2);
 
         recent.save_to_file(&file).unwrap();
         let loaded = RecentDocuments::load_from_file(&file);
         assert_eq!(loaded.entries(), recent.entries());
+
+        // Symlink must be refused for both read and write
+        let link = dir.join("symlink_recent.txt");
+        if std::os::unix::fs::symlink(&file, &link).is_ok() {
+            assert!(RecentDocuments::load_from_file(&link).is_empty());
+            assert!(recent.save_to_file(&link).is_err());
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -85,8 +85,13 @@ impl RasterPage {
         rotation_deg: u16,
         max_dim: u32,
     ) -> Self {
-        self.downscaled(max_dim)
-            .transformed_rgba(adjustments, page_source_index, annotations, rotation_deg)
+        self.downscaled(max_dim).transformed_rgba(
+            adjustments,
+            page_source_index,
+            annotations,
+            rotation_deg,
+            false,
+        )
     }
 
     /// Pure-Rust bilinear 2D rotation by `angle_deg` (clockwise positive) into a
@@ -97,7 +102,18 @@ impl RasterPage {
         angle_deg: f32,
         canvas_bg_rgb: u32,
     ) -> Option<(Arc<gpui::RenderImage>, u32, u32)> {
-        if self.width == 0 || self.height == 0 || !angle_deg.is_finite() {
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_RASTER_DIM
+            || self.height > MAX_RASTER_DIM
+            || !angle_deg.is_finite()
+        {
+            return None;
+        }
+        let expected = (self.width as usize)
+            .checked_mul(self.height as usize)?
+            .checked_mul(4)?;
+        if self.rgba.len() < expected {
             return None;
         }
         let sw = self.width as i32;
@@ -177,10 +193,20 @@ impl RasterPage {
                     + src[i01 + 2] as f32 * w01
                     + src[i11 + 2] as f32 * w11;
 
+                let a = (src[i00 + 3] as f32 * w00
+                    + src[i10 + 3] as f32 * w10
+                    + src[i01 + 3] as f32 * w01
+                    + src[i11 + 3] as f32 * w11)
+                    / 255.0;
+                // Composite translucent pixels over white page background before canvas blend
+                let pr = r * a + 255.0 * (1.0 - a);
+                let pg = g * a + 255.0 * (1.0 - a);
+                let pb = b * a + 255.0 * (1.0 - a);
+
                 let inv = 1.0 - cov;
-                bgra[out_i] = (b * cov + bg_b as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                bgra[out_i + 1] = (g * cov + bg_g as f32 * inv).round().clamp(0.0, 255.0) as u8;
-                bgra[out_i + 2] = (r * cov + bg_r as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                bgra[out_i] = (pb * cov + bg_b as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                bgra[out_i + 1] = (pg * cov + bg_g as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                bgra[out_i + 2] = (pr * cov + bg_r as f32 * inv).round().clamp(0.0, 255.0) as u8;
                 bgra[out_i + 3] = 255;
             }
         }
@@ -215,16 +241,38 @@ impl RasterPage {
         }
     }
 
+    /// Canonical transform pipeline in source-page space:
+    /// 1. Color adjustments
+    /// 2. Visible annotations (for print/export)
+    /// 3. Redactions LAST (opaque black always obliterates both content and markups)
+    /// 4. Flip horizontal / vertical
+    /// 5. Cardinal rotation (0/90/180/270 deg)
     fn transformed_rgba(
         &self,
         adjustments: &ImageAdjustments,
         page_source_index: usize,
         annotations: &[Annotation],
         rotation_deg: u16,
+        include_visible_markups: bool,
     ) -> Self {
         let mut rgba = self.rgba.clone();
         adjustments.apply_rgba(&mut rgba);
-        burn_redactions_rgba(&mut rgba, self.width, self.height, page_source_index, annotations);
+        if include_visible_markups {
+            burn_visible_annotations_rgba(
+                &mut rgba,
+                self.width,
+                self.height,
+                page_source_index,
+                annotations,
+            );
+        }
+        burn_redactions_rgba(
+            &mut rgba,
+            self.width,
+            self.height,
+            page_source_index,
+            annotations,
+        );
         let mut page = Self {
             width: self.width,
             height: self.height,
@@ -240,7 +288,8 @@ impl RasterPage {
     }
 
     /// Produce an RGBA8 raster ready for native `BPrintJob` spooling with all
-    /// color adjustments, redactions, visible markups, flips, and rotation applied.
+    /// color adjustments, visible markups, redactions (burned last), flips, and
+    /// rotation applied in canonical coordinate space.
     pub fn to_print_rgba(
         &self,
         adjustments: &ImageAdjustments,
@@ -248,16 +297,13 @@ impl RasterPage {
         annotations: &[Annotation],
         rotation_deg: u16,
     ) -> Self {
-        let mut page =
-            self.transformed_rgba(adjustments, page_source_index, annotations, rotation_deg);
-        burn_visible_annotations_rgba(
-            &mut page.rgba,
-            page.width,
-            page.height,
+        self.transformed_rgba(
+            adjustments,
             page_source_index,
             annotations,
-        );
-        page
+            rotation_deg,
+            true,
+        )
     }
 
     /// Convert RGBA8 into a GPUI `RenderImage` (BGRA8 frame) after applying
@@ -269,8 +315,13 @@ impl RasterPage {
         annotations: &[Annotation],
         rotation_deg: u16,
     ) -> Option<Arc<gpui::RenderImage>> {
-        let mut page =
-            self.transformed_rgba(adjustments, page_source_index, annotations, rotation_deg);
+        let mut page = self.transformed_rgba(
+            adjustments,
+            page_source_index,
+            annotations,
+            rotation_deg,
+            false,
+        );
         // Convert RGBA -> BGRA for GPUI RenderImage
         for px in page.rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
@@ -289,8 +340,13 @@ impl RasterPage {
         annotations: &[Annotation],
         rotation_deg: u16,
     ) -> Result<(), String> {
-        let page =
-            self.transformed_rgba(adjustments, page_source_index, annotations, rotation_deg);
+        let page = self.transformed_rgba(
+            adjustments,
+            page_source_index,
+            annotations,
+            rotation_deg,
+            true,
+        );
         let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(page.width, page.height, page.rgba)
             .ok_or_else(|| "invalid raster dimensions".to_string())?;
         let mut cursor = std::io::Cursor::new(Vec::new());
@@ -359,11 +415,17 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Stri
     Ok(bytes)
 }
 
-/// Render a PDF page using pure-Rust `hayro` with strict dimension bounds.
-pub fn render_pdf_page(pdf_bytes: Arc<Vec<u8>>, page_idx: usize, max_dim: u32) -> Option<RasterPage> {
+/// Parse a PDF once for multi-page batch rendering (e.g. printing).
+pub fn parse_pdf(pdf_bytes: Arc<Vec<u8>>) -> Option<Pdf> {
+    catch_unwind(AssertUnwindSafe(move || Pdf::new(pdf_bytes).ok()))
+        .ok()
+        .flatten()
+}
+
+/// Render a page from an already-parsed `hayro` `Pdf` with strict dimension bounds.
+pub fn render_pdf_page_from_doc(pdf: &Pdf, page_idx: usize, max_dim: u32) -> Option<RasterPage> {
     let capped = max_dim.clamp(64, MAX_RASTER_DIM);
-    catch_unwind(AssertUnwindSafe(move || {
-        let pdf = Pdf::new(pdf_bytes).ok()?;
+    catch_unwind(AssertUnwindSafe(|| {
         let page = pdf.pages().get(page_idx)?;
         let (pw, ph) = page.render_dimensions();
         if !pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0 {
@@ -398,6 +460,12 @@ pub fn render_pdf_page(pdf_bytes: Arc<Vec<u8>>, page_idx: usize, max_dim: u32) -
     }))
     .ok()
     .flatten()
+}
+
+/// Render a PDF page using pure-Rust `hayro` with strict dimension bounds.
+pub fn render_pdf_page(pdf_bytes: Arc<Vec<u8>>, page_idx: usize, max_dim: u32) -> Option<RasterPage> {
+    let pdf = parse_pdf(pdf_bytes)?;
+    render_pdf_page_from_doc(&pdf, page_idx, max_dim)
 }
 
 pub fn pdf_page_count(pdf_bytes: Arc<Vec<u8>>) -> Option<usize> {
@@ -518,7 +586,7 @@ mod tests {
 
     #[test]
     fn raster_page_to_print_rgba_applies_rotation_and_markup() {
-        use crate::markup::AnnotationKind;
+        use crate::markup::{AnnotationKind, view_to_source_rect};
         let page = RasterPage {
             width: 40,
             height: 20,
@@ -539,5 +607,59 @@ mod tests {
         assert_eq!((printed.width, printed.height), (20, 40));
         let center = (20 * 20 + 10) * 4;
         assert!(printed.rgba[center + 2] < 210);
+
+        // Exhaustive redaction integrity check across all 16 dihedral orientations:
+        for &rot in &[0u16, 90, 180, 270] {
+            for &fh in &[false, true] {
+                for &fv in &[false, true] {
+                    let (sx, sy, sw, sh) =
+                        view_to_source_rect(0.10, 0.10, 0.25, 0.25, fh, fv, rot);
+                    let red = Annotation {
+                        id: 2,
+                        page_source_index: 0,
+                        kind: AnnotationKind::Redact,
+                        x: sx,
+                        y: sy,
+                        w: sw,
+                        h: sh,
+                        color_rgb: 0x000000,
+                        text: String::new(),
+                    };
+                    let overlap_hl = Annotation {
+                        id: 3,
+                        page_source_index: 0,
+                        kind: AnnotationKind::Highlight,
+                        x: sx,
+                        y: sy,
+                        w: sw,
+                        h: sh,
+                        color_rgb: 0xFFE066,
+                        text: String::new(),
+                    };
+                    let adj = ImageAdjustments {
+                        flip_h: fh,
+                        flip_v: fv,
+                        ..ImageAdjustments::default()
+                    };
+                    let out = page.to_print_rgba(&adj, 0, &[overlap_hl, red], rot);
+                    let px_x = (0.22 * out.width as f32) as usize;
+                    let px_y = (0.22 * out.height as f32) as usize;
+                    let idx = (px_y * out.width as usize + px_x) * 4;
+                    assert_eq!(
+                        &out.rgba[idx..idx + 4],
+                        &[0, 0, 0, 255],
+                        "redaction missed target at rot={rot} fh={fh} fv={fv}"
+                    );
+                }
+            }
+        }
+
+        // Malformed undersized RasterPage must return None rather than panic
+        let bad = RasterPage {
+            width: 40,
+            height: 20,
+            rgba: vec![0u8; 16],
+        };
+        assert!(bad.rotated_arbitrary_to_gpui(30.0, 0x141518).is_none());
     }
 }

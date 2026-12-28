@@ -18,12 +18,14 @@ use renku_preview::document::{
     DocumentTab, ExportFormat, OutlineItem, PageSlot, SidebarMode, ViewMode,
 };
 use renku_preview::i18n::Catalog;
-use renku_preview::markup::{Annotation, AnnotationKind};
+use renku_preview::markup::{
+    Annotation, AnnotationKind, source_to_view_rect, view_to_source_rect,
+};
 use renku_preview::open_dialog::{show_native_open_dialog, show_native_save_dialog};
 use renku_preview::recent::RecentDocuments;
 use renku_preview::render::{
-    MAX_FILE_BYTES, MAX_RASTER_DIM, RasterPage, decode_raster_image, pdf_page_count,
-    read_regular_bounded, render_pdf_page,
+    MAX_FILE_BYTES, MAX_RASTER_DIM, RasterPage, decode_raster_image, parse_pdf, pdf_page_count,
+    read_regular_bounded, render_pdf_page, render_pdf_page_from_doc,
 };
 use renku_window::{PrintJob, compute_print_target_px, print_page_setup};
 use std::cell::RefCell;
@@ -31,10 +33,13 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SIDEBAR_WIDTH: f32 = 210.0;
 const MAX_MAIN_IMAGE_CACHE: usize = 8;
+const MAX_PDF_PAGES: usize = 2_000;
+const MAX_OPEN_TABS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewCmd {
@@ -123,9 +128,17 @@ pub struct PreviewView {
     rotation_anim_slot: Option<usize>,
     rotation_anim_proxy: Option<RasterPage>,
     rotation_anim_image: Option<Arc<RenderImage>>,
+    pending_drop_images: Vec<Arc<RenderImage>>,
     last_window_title: String,
     print_settings: Option<Vec<u8>>,
+    print_cancel: Arc<AtomicBool>,
     toast: Option<(String, Instant)>,
+}
+
+impl Drop for PreviewView {
+    fn drop(&mut self) {
+        self.print_cancel.store(true, Ordering::Release);
+    }
 }
 
 impl Focusable for PreviewView {
@@ -148,7 +161,7 @@ impl PreviewView {
         let mut next_tab_id = 1u64;
         let mut recent_docs = RecentDocuments::load_default();
         let mut recorded_any = false;
-        for path in files {
+        for path in files.into_iter().take(MAX_OPEN_TABS) {
             if let Some(rt) = Self::open_file_tab(next_tab_id, path.clone()) {
                 recent_docs.record(path);
                 recorded_any = true;
@@ -187,8 +200,10 @@ impl PreviewView {
             rotation_anim_slot: None,
             rotation_anim_proxy: None,
             rotation_anim_image: None,
+            pending_drop_images: Vec::new(),
             last_window_title: String::new(),
             print_settings: None,
+            print_cancel: Arc::new(AtomicBool::new(false)),
             toast: None,
         };
         if view.tabs.is_empty() {
@@ -276,6 +291,12 @@ impl PreviewView {
             self.recent_docs.record(canonical);
             return true;
         }
+        if self.tabs.len() >= MAX_OPEN_TABS {
+            self.set_toast(format!(
+                "Maximum of {MAX_OPEN_TABS} open tabs reached — close a tab first"
+            ));
+            return false;
+        }
         let id = self.next_tab_id;
         if let Some(rt) = Self::open_file_tab(id, path) {
             self.recent_docs.record(canonical);
@@ -317,7 +338,7 @@ impl PreviewView {
 
         if bytes.starts_with(b"%PDF-") {
             let arc = Arc::new(bytes);
-            let total = pdf_page_count(Arc::clone(&arc))?;
+            let total = pdf_page_count(Arc::clone(&arc))?.min(MAX_PDF_PAGES);
             if total == 0 {
                 return None;
             }
@@ -376,7 +397,11 @@ impl PreviewView {
         if idx >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(idx);
+        let removed = self.tabs.remove(idx);
+        self.pending_drop_images
+            .extend(removed.main_images.into_values());
+        self.pending_drop_images
+            .extend(removed.thumb_images.into_values());
         if self.tabs.is_empty() {
             self.active_tab = 0;
             self.markup_open = false;
@@ -456,7 +481,9 @@ impl PreviewView {
                     {
                         while rt.main_images.len() >= MAX_MAIN_IMAGE_CACHE {
                             if let Some(oldest) = rt.main_image_order.pop_front() {
-                                rt.main_images.remove(&oldest);
+                                if let Some(evicted) = rt.main_images.remove(&oldest) {
+                                    self.pending_drop_images.push(evicted);
+                                }
                             } else {
                                 break;
                             }
@@ -471,9 +498,11 @@ impl PreviewView {
 
     fn invalidate_active_renders(&mut self) {
         if let Some(rt) = self.tabs.get_mut(self.active_tab) {
-            rt.main_images.clear();
+            self.pending_drop_images
+                .extend(rt.main_images.drain().map(|(_, im)| im));
             rt.main_image_order.clear();
-            rt.thumb_images.clear();
+            self.pending_drop_images
+                .extend(rt.thumb_images.drain().map(|(_, im)| im));
         }
         self.ensure_active_rendered();
     }
@@ -647,6 +676,8 @@ impl PreviewView {
         let adjustments = rt.tab.adjustments;
         let annotations = rt.tab.annotations.clone();
         let prev_settings = self.print_settings.clone();
+        let cancel_flag = Arc::clone(&self.print_cancel);
+        cancel_flag.store(false, Ordering::Release);
 
         self.dialog_open = true;
         cx.spawn(async move |this, cx| {
@@ -657,6 +688,18 @@ impl PreviewView {
                         PrintJob::configure(&title, prev_settings.as_deref(), pages.len())?
                     else {
                         return Ok(None);
+                    };
+
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let parsed_pdf = match pdf_bytes {
+                        Some(ref bytes) => {
+                            Some(parse_pdf(Arc::clone(bytes)).ok_or_else(|| {
+                                "Failed to parse PDF document for printing".to_string()
+                            })?)
+                        }
+                        None => None,
                     };
 
                     job.begin()?;
@@ -670,11 +713,14 @@ impl PreviewView {
 
                     let mut spooled = 0usize;
                     for page_num in info.first_page..=info.last_page {
+                        if cancel_flag.load(Ordering::Acquire) {
+                            return Ok(None);
+                        }
                         let Some(&(src_idx, rot_deg)) = pages.get(page_num - 1) else {
                             continue;
                         };
-                        let raw_raster = if let Some(ref pdf) = pdf_bytes {
-                            render_pdf_page(Arc::clone(pdf), src_idx, target_px)
+                        let raw_raster = if let Some(ref pdf) = parsed_pdf {
+                            render_pdf_page_from_doc(pdf, src_idx, target_px)
                         } else {
                             raster_pages.get(&src_idx).cloned()
                         };
@@ -693,6 +739,9 @@ impl PreviewView {
 
                     if spooled == 0 {
                         return Err("No pages in selected range".into());
+                    }
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Ok(None);
                     }
                     job.commit()?;
                     Ok(Some((spooled, updated_settings)))
@@ -729,27 +778,34 @@ impl PreviewView {
             AnnotationKind::Signature => (0.24, 0.08),
             _ => (0.30, 0.045),
         };
-        let x = (norm_x - w * 0.5).clamp(0.02, 1.0 - w - 0.02);
-        let y = (norm_y - h * 0.5).clamp(0.02, 1.0 - h - 0.02);
+        let vx = (norm_x - w * 0.5).clamp(0.02, 1.0 - w - 0.02);
+        let vy = (norm_y - h * 0.5).clamp(0.02, 1.0 - h - 0.02);
         if let Some(rt) = self.tabs.get_mut(self.active_tab)
             && let Some(slot) = rt.tab.pages.get(slot_idx)
         {
             let src_idx = slot.source_index;
+            let (sx, sy, sw, sh) = view_to_source_rect(
+                vx,
+                vy,
+                w,
+                h,
+                rt.tab.adjustments.flip_h,
+                rt.tab.adjustments.flip_v,
+                slot.rotation_deg,
+            );
             rt.tab.add_annotation(Annotation {
                 id: 0,
                 page_source_index: src_idx,
                 kind: tool,
-                x,
-                y,
-                w,
-                h,
+                x: sx,
+                y: sy,
+                w: sw,
+                h: sh,
                 color_rgb: color,
                 text: tool.label().to_string(),
             });
-            rt.main_images.clear();
-            rt.thumb_images.clear();
         }
-        self.ensure_active_rendered();
+        self.invalidate_active_renders();
         self.set_toast(format!("Added {} markup", tool.label()));
     }
 
@@ -828,6 +884,7 @@ impl PreviewView {
             PreviewCmd::PageSetup => self.open_page_setup(cx),
             PreviewCmd::Print => self.print_active_document(cx),
             PreviewCmd::Quit => {
+                self.print_cancel.store(true, Ordering::Release);
                 window.remove_window();
                 cx.quit();
             }
@@ -835,6 +892,7 @@ impl PreviewView {
                 if let Some(rt) = self.tabs.get_mut(self.active_tab)
                     && rt.tab.undo()
                 {
+                    self.cancel_rotation_anim(window);
                     self.invalidate_active_renders();
                     self.set_toast("Undid last action");
                 }
@@ -843,6 +901,7 @@ impl PreviewView {
                 if let Some(rt) = self.tabs.get_mut(self.active_tab)
                     && rt.tab.redo()
                 {
+                    self.cancel_rotation_anim(window);
                     self.invalidate_active_renders();
                     self.set_toast("Redid last action");
                 }
@@ -860,6 +919,7 @@ impl PreviewView {
                 if let Some(rt) = self.tabs.get_mut(self.active_tab) {
                     let cur = rt.tab.current_page;
                     if cur > 0 && rt.tab.move_page(cur, cur - 1) {
+                        self.cancel_rotation_anim(window);
                         self.invalidate_active_renders();
                     }
                 }
@@ -868,6 +928,7 @@ impl PreviewView {
                 if let Some(rt) = self.tabs.get_mut(self.active_tab) {
                     let cur = rt.tab.current_page;
                     if cur + 1 < rt.tab.page_count() && rt.tab.move_page(cur, cur + 1) {
+                        self.cancel_rotation_anim(window);
                         self.invalidate_active_renders();
                     }
                 }
@@ -876,6 +937,7 @@ impl PreviewView {
                 if let Some(rt) = self.tabs.get_mut(self.active_tab) {
                     let cur = rt.tab.current_page;
                     if rt.tab.delete_page(cur) {
+                        self.cancel_rotation_anim(window);
                         self.invalidate_active_renders();
                         self.set_toast("Deleted page");
                     }
@@ -945,12 +1007,14 @@ impl PreviewView {
             PreviewCmd::FlipHorizontal => {
                 if let Some(rt) = self.tabs.get_mut(self.active_tab) {
                     rt.tab.adjustments.flip_h = !rt.tab.adjustments.flip_h;
+                    self.cancel_rotation_anim(window);
                     self.invalidate_active_renders();
                 }
             }
             PreviewCmd::FlipVertical => {
                 if let Some(rt) = self.tabs.get_mut(self.active_tab) {
                     rt.tab.adjustments.flip_v = !rt.tab.adjustments.flip_v;
+                    self.cancel_rotation_anim(window);
                     self.invalidate_active_renders();
                 }
             }
@@ -1096,11 +1160,8 @@ struct PreviewPalette {
 }
 
 type MenuEntryRow = (MenuItem, Option<PreviewCmd>);
-type MenuSpec = (
-    Vec<TopMenu>,
-    Vec<Vec<Option<PreviewCmd>>>,
-    Vec<Option<PreviewCmd>>,
-);
+type SubmenuCmdMap = HashMap<(usize, usize), Vec<Option<PreviewCmd>>>;
+type MenuSpec = (Vec<TopMenu>, Vec<Vec<Option<PreviewCmd>>>, SubmenuCmdMap);
 
 fn build_menu_spec(
     caps: MenuCapabilities,
@@ -1332,7 +1393,9 @@ fn build_menu_spec(
         top_menus.push(TopMenu::new(title, items));
         cmd_table.push(cmds);
     }
-    (top_menus, cmd_table, recent_cmds)
+    let mut submenu_cmds = SubmenuCmdMap::new();
+    submenu_cmds.insert((0, 1), recent_cmds);
+    (top_menus, cmd_table, submenu_cmds)
 }
 
 fn compute_page_display_size(
@@ -1369,7 +1432,15 @@ fn normalized_click_coords(
     width: f32,
     height: f32,
 ) -> (f32, f32) {
-    if width <= 0.0 || height <= 0.0 {
+    if !click_x.is_finite()
+        || !click_y.is_finite()
+        || !origin_x.is_finite()
+        || !origin_y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+    {
         return (0.5, 0.5);
     }
     let nx = ((click_x - origin_x) / width).clamp(0.0, 1.0);
@@ -1389,6 +1460,9 @@ fn step_search_match(matches: &[usize], current_cursor: usize, delta: isize) -> 
 
 impl Render for PreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        for dead in self.pending_drop_images.drain(..) {
+            let _ = window.drop_image(dead);
+        }
         if !self.focus_handle.is_focused(window) {
             window.focus(&self.focus_handle, cx);
         }
@@ -1412,7 +1486,7 @@ impl Render for PreviewView {
         // Haiku Menu Bar (File | Edit | View | Tools)
         let caps = self.capabilities();
         let recent_labels = self.recent_docs.display_labels();
-        let (top_menus, cmd_table, recent_cmds) =
+        let (top_menus, cmd_table, submenu_cmds) =
             build_menu_spec(caps, &recent_labels, |k| self.tr(k));
         let menu_bar_state = MenuBarState {
             menus: top_menus,
@@ -1425,7 +1499,7 @@ impl Render for PreviewView {
         let entity_sub_select = cx.entity().clone();
         let entity_dismiss = cx.entity().clone();
         let cmd_table = Arc::new(cmd_table);
-        let recent_cmds = Arc::new(recent_cmds);
+        let submenu_cmds = Arc::new(submenu_cmds);
         let menu_bar = renku_menu_bar_with_submenus(
             &self.theme,
             &menu_bar_state,
@@ -1474,8 +1548,12 @@ impl Render for PreviewView {
                     }
                 });
             },
-            move |_menu_idx, _item_idx, sub_idx, _ev, window, app| {
-                let cmd = recent_cmds.get(sub_idx).copied().flatten();
+            move |menu_idx, item_idx, sub_idx, _ev, window, app| {
+                let cmd = submenu_cmds
+                    .get(&(menu_idx, item_idx))
+                    .and_then(|rows| rows.get(sub_idx))
+                    .copied()
+                    .flatten();
                 entity_sub_select.update(app, |this, cx| {
                     if let Some(c) = cmd {
                         this.execute_cmd(c, window, cx);
@@ -1569,7 +1647,8 @@ impl Render for PreviewView {
                         .gap(px(6.0))
                         .text_xs()
                         .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.cancel_rotation_anim(window);
                             this.active_tab = i;
                             this.sync_sidebar_for_active_tab();
                             this.ensure_active_rendered();
@@ -1586,8 +1665,9 @@ impl Render for PreviewView {
                                 .text_color(rgb(if active { 0xE2E8F0 } else { pal.muted }))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                    cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
+                                        this.cancel_rotation_anim(window);
                                         this.close_tab_at(i);
                                         cx.notify();
                                     }),
@@ -1913,7 +1993,8 @@ impl Render for PreviewView {
                                 .border_2()
                                 .border_color(rgb(if active { pal.accent } else { pal.border }))
                                 .bg(rgb(pal.surface))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cancel_rotation_anim(window);
                                     if let Some(rt) = this.tabs.get_mut(this.active_tab) {
                                         rt.tab.current_page = i;
                                     }
@@ -1948,7 +2029,8 @@ impl Render for PreviewView {
                                 .text_xs()
                                 .bg(rgb(if active { pal.accent } else { pal.sidebar }))
                                 .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.cancel_rotation_anim(window);
                                     if let Some(rt) = this.tabs.get_mut(this.active_tab) {
                                         rt.tab.current_page = item
                                             .page_index
@@ -2080,6 +2162,9 @@ impl Render for PreviewView {
                     .absolute()
                     .size_full();
 
+                    let flip_h = rt.tab.adjustments.flip_h;
+                    let flip_v = rt.tab.adjustments.flip_v;
+                    let slot_rot = slot.rotation_deg;
                     let mut frame = div()
                         .id(SharedString::from(format!("page-slot-{slot_idx}")))
                         .relative()
@@ -2092,7 +2177,10 @@ impl Render for PreviewView {
                         .overflow_hidden()
                         .child(bounds_tracker)
                         .children(page_img.map(|im| img(im).size_full().object_fit(ObjectFit::Contain)))
-                        .children(annots.into_iter().map(|a| {
+                        .children(annots.into_iter().map(move |a| {
+                            let (vx, vy, vw, vh) = source_to_view_rect(
+                                a.x, a.y, a.w, a.h, flip_h, flip_v, slot_rot,
+                            );
                             let bg = if a.kind == AnnotationKind::Redact {
                                 rgba(0x000000FF)
                             } else {
@@ -2100,10 +2188,10 @@ impl Render for PreviewView {
                             };
                             div()
                                 .absolute()
-                                .left(px(a.x * page_w))
-                                .top(px(a.y * page_h))
-                                .w(px(a.w * page_w))
-                                .h(px(a.h * page_h))
+                                .left(px(vx * page_w))
+                                .top(px(vy * page_h))
+                                .w(px(vw * page_w))
+                                .h(px(vh * page_h))
                                 .rounded(px(3.0))
                                 .bg(bg)
                                 .px(px(4.0))
@@ -2403,7 +2491,7 @@ mod tests {
             markup_open: false,
             adjust_open: false,
         };
-        let (menus, cmds, empty_recent_cmds) = build_menu_spec(empty_caps, &[], |s| s.to_string());
+        let (menus, cmds, empty_sub_cmds) = build_menu_spec(empty_caps, &[], |s| s.to_string());
         assert_eq!(menus.len(), 4);
         assert_eq!(
             menus.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(),
@@ -2412,7 +2500,7 @@ mod tests {
         for (m, c) in menus.iter().zip(cmds.iter()) {
             assert_eq!(m.items.len(), c.len());
         }
-        assert_eq!(empty_recent_cmds, vec![None]);
+        assert_eq!(empty_sub_cmds.get(&(0, 1)), Some(&vec![None]));
         // Open, Open Recent submenu, and Quit stay enabled even with no doc; Close Tab and Export are disabled
         assert!(matches!(
             &menus[0].items[0],
@@ -2467,15 +2555,15 @@ mod tests {
             adjust_open: false,
         };
         let recents = vec!["a.pdf".to_string(), "b.jpg".to_string()];
-        let (pdf_menus, _, recent_cmds) = build_menu_spec(pdf_caps, &recents, |s| s.to_string());
+        let (pdf_menus, _, sub_cmds) = build_menu_spec(pdf_caps, &recents, |s| s.to_string());
         assert_eq!(
-            recent_cmds,
-            vec![
+            sub_cmds.get(&(0, 1)),
+            Some(&vec![
                 Some(PreviewCmd::OpenRecent(0)),
                 Some(PreviewCmd::OpenRecent(1)),
                 None,
                 Some(PreviewCmd::ClearRecent),
-            ]
+            ])
         );
         assert!(matches!(
             &pdf_menus[0].items[1],
