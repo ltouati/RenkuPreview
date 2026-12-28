@@ -53,14 +53,26 @@ fn main() -> ExitCode {
 
     Application::with_platform(platform).run(move |cx| {
         let mut theme = HaikuTheme::from_system();
+        let sys_plain = theme.plain_font_size;
+        let sys_bold = theme.bold_font_size;
         if let Some(dark) = force_dark {
             theme = if dark {
                 HaikuTheme::dark()
             } else {
                 HaikuTheme::light()
             };
+            theme.plain_font_size = sys_plain;
+            theme.bold_font_size = sys_bold;
         }
-        let bounds = Bounds::centered(None, size(px(1120.0), px(740.0)), cx);
+        let ui_scale = (theme.plain_font_size / 12.0).clamp(1.0, 2.0);
+        let bounds = Bounds::centered(
+            None,
+            size(
+                px((1120.0 * ui_scale).round().min(1680.0)),
+                px((740.0 * ui_scale).round().min(1080.0)),
+            ),
+            cx,
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -72,6 +84,7 @@ fn main() -> ExitCode {
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
+            window.set_rem_size(px(16.0 * ui_scale));
             cx.new(|cx| PreviewView::new(theme, catalog, files, window, cx))
         })
         .detach();
