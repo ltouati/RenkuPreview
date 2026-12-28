@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::document::{ExportFormat, ImageAdjustments};
-use crate::markup::{Annotation, burn_redactions_rgba};
+use crate::markup::{Annotation, burn_redactions_rgba, burn_visible_annotations_rgba};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
@@ -236,6 +236,27 @@ impl RasterPage {
         if rotation_deg % 360 != 0 {
             page = page.rotated(rotation_deg);
         }
+        page
+    }
+
+    /// Produce an RGBA8 raster ready for native `BPrintJob` spooling with all
+    /// color adjustments, redactions, visible markups, flips, and rotation applied.
+    pub fn to_print_rgba(
+        &self,
+        adjustments: &ImageAdjustments,
+        page_source_index: usize,
+        annotations: &[Annotation],
+        rotation_deg: u16,
+    ) -> Self {
+        let mut page =
+            self.transformed_rgba(adjustments, page_source_index, annotations, rotation_deg);
+        burn_visible_annotations_rgba(
+            &mut page.rgba,
+            page.width,
+            page.height,
+            page_source_index,
+            annotations,
+        );
         page
     }
 
@@ -493,5 +514,30 @@ mod tests {
         assert_eq!((w90, h90), (20, 40));
 
         assert!(page.rotated_arbitrary_to_gpui(f32::NAN, 0x141518).is_none());
+    }
+
+    #[test]
+    fn raster_page_to_print_rgba_applies_rotation_and_markup() {
+        use crate::markup::AnnotationKind;
+        let page = RasterPage {
+            width: 40,
+            height: 20,
+            rgba: vec![255u8; 40 * 20 * 4],
+        };
+        let hl = Annotation {
+            id: 1,
+            page_source_index: 0,
+            kind: AnnotationKind::Highlight,
+            x: 0.2,
+            y: 0.2,
+            w: 0.6,
+            h: 0.6,
+            color_rgb: 0xFFE066,
+            text: "Highlight".into(),
+        };
+        let printed = page.to_print_rgba(&ImageAdjustments::default(), 0, &[hl], 90);
+        assert_eq!((printed.width, printed.height), (20, 40));
+        let center = (20 * 20 + 10) * 4;
+        assert!(printed.rgba[center + 2] < 210);
     }
 }

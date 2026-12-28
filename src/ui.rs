@@ -21,9 +21,10 @@ use renku_preview::i18n::Catalog;
 use renku_preview::markup::{Annotation, AnnotationKind};
 use renku_preview::open_dialog::{show_native_open_dialog, show_native_save_dialog};
 use renku_preview::render::{
-    MAX_FILE_BYTES, RasterPage, decode_raster_image, pdf_page_count, read_regular_bounded,
-    render_pdf_page,
+    MAX_FILE_BYTES, MAX_RASTER_DIM, RasterPage, decode_raster_image, pdf_page_count,
+    read_regular_bounded, render_pdf_page,
 };
+use renku_window::{PrintJob, compute_print_target_px, print_page_setup};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -39,6 +40,8 @@ enum PreviewCmd {
     Open,
     CloseTab,
     Export(ExportFormat),
+    PageSetup,
+    Print,
     Quit,
     Undo,
     Redo,
@@ -116,6 +119,7 @@ pub struct PreviewView {
     rotation_anim_proxy: Option<RasterPage>,
     rotation_anim_image: Option<Arc<RenderImage>>,
     last_window_title: String,
+    print_settings: Option<Vec<u8>>,
     toast: Option<(String, Instant)>,
 }
 
@@ -170,6 +174,7 @@ impl PreviewView {
             rotation_anim_proxy: None,
             rotation_anim_image: None,
             last_window_title: String::new(),
+            print_settings: None,
             toast: None,
         };
         if view.tabs.is_empty() {
@@ -528,6 +533,137 @@ impl PreviewView {
         .detach();
     }
 
+    fn open_page_setup(&mut self, cx: &mut Context<Self>) {
+        if self.dialog_open {
+            return;
+        }
+        let Some(rt) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let title = rt.tab.title.clone();
+        let prev_settings = self.print_settings.clone();
+        self.dialog_open = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { print_page_setup(&title, prev_settings.as_deref()) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.dialog_open = false;
+                match result {
+                    Ok(Some(bytes)) => {
+                        view.print_settings = Some(bytes);
+                        view.set_toast("Page setup updated");
+                    }
+                    Ok(None) => {}
+                    Err(e) => view.set_toast(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn print_active_document(&mut self, cx: &mut Context<Self>) {
+        if self.dialog_open {
+            return;
+        }
+        let Some(rt) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        if rt.tab.pages.is_empty() {
+            self.set_toast("No pages to print");
+            return;
+        }
+        let title = rt.tab.title.clone();
+        let pages: Vec<(usize, u16)> = rt
+            .tab
+            .pages
+            .iter()
+            .map(|p| (p.source_index, p.rotation_deg))
+            .collect();
+        let pdf_bytes = rt.pdf_bytes.clone();
+        let raster_pages = if pdf_bytes.is_none() {
+            rt.raster_pages.clone()
+        } else {
+            HashMap::new()
+        };
+        let adjustments = rt.tab.adjustments;
+        let annotations = rt.tab.annotations.clone();
+        let prev_settings = self.print_settings.clone();
+
+        self.dialog_open = true;
+        cx.spawn(async move |this, cx| {
+            let outcome: Result<Option<(usize, Vec<u8>)>, String> = cx
+                .background_executor()
+                .spawn(async move {
+                    let Some((mut job, info, updated_settings)) =
+                        PrintJob::configure(&title, prev_settings.as_deref(), pages.len())?
+                    else {
+                        return Ok(None);
+                    };
+
+                    job.begin()?;
+                    let target_px = compute_print_target_px(
+                        info.printable_width_pt,
+                        info.printable_height_pt,
+                        info.x_dpi,
+                        info.y_dpi,
+                        MAX_RASTER_DIM,
+                    );
+
+                    let mut spooled = 0usize;
+                    for page_num in info.first_page..=info.last_page {
+                        let Some(&(src_idx, rot_deg)) = pages.get(page_num - 1) else {
+                            continue;
+                        };
+                        let raw_raster = if let Some(ref pdf) = pdf_bytes {
+                            render_pdf_page(Arc::clone(pdf), src_idx, target_px)
+                        } else {
+                            raster_pages.get(&src_idx).cloned()
+                        };
+                        let Some(rp) = raw_raster else {
+                            return Err(format!("Failed to render page {page_num} for printing"));
+                        };
+                        let print_page =
+                            rp.to_print_rgba(&adjustments, src_idx, &annotations, rot_deg);
+                        job.spool_rgba_page(
+                            &print_page.rgba,
+                            print_page.width,
+                            print_page.height,
+                        )?;
+                        spooled += 1;
+                    }
+
+                    if spooled == 0 {
+                        return Err("No pages in selected range".into());
+                    }
+                    job.commit()?;
+                    Ok(Some((spooled, updated_settings)))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                view.dialog_open = false;
+                match outcome {
+                    Ok(Some((count, updated))) => {
+                        if !updated.is_empty() {
+                            view.print_settings = Some(updated);
+                        }
+                        view.set_toast(format!(
+                            "Sent {count} {} to printer",
+                            if count == 1 { "page" } else { "pages" }
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(e) => view.set_toast(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn place_markup_at(&mut self, slot_idx: usize, norm_x: f32, norm_y: f32) {
         let tool = self.active_tool;
         let color = self.active_color;
@@ -626,6 +762,8 @@ impl PreviewView {
                 self.close_tab_at(self.active_tab);
             }
             PreviewCmd::Export(fmt) => self.export_current_page(fmt, cx),
+            PreviewCmd::PageSetup => self.open_page_setup(cx),
+            PreviewCmd::Print => self.print_active_document(cx),
             PreviewCmd::Quit => {
                 window.remove_window();
                 cx.quit();
@@ -801,6 +939,7 @@ impl PreviewView {
             let cmd = match key {
                 "o" => Some(PreviewCmd::Open),
                 "w" if !self.tabs.is_empty() => Some(PreviewCmd::CloseTab),
+                "p" if !self.tabs.is_empty() => Some(PreviewCmd::Print),
                 "q" => Some(PreviewCmd::Quit),
                 "z" if mods.shift => Some(PreviewCmd::Redo),
                 "z" => Some(PreviewCmd::Undo),
@@ -922,6 +1061,17 @@ fn build_menu_spec(caps: MenuCapabilities, tr: impl Fn(&str) -> String) -> MenuS
                 (
                     MenuItem::action(tr("Export as WebP…")).with_enabled(caps.has_doc),
                     Some(PreviewCmd::Export(ExportFormat::Webp)),
+                ),
+                (MenuItem::Separator, None),
+                (
+                    MenuItem::action(tr("Page Setup…")).with_enabled(caps.has_doc),
+                    Some(PreviewCmd::PageSetup),
+                ),
+                (
+                    MenuItem::action(tr("Print…"))
+                        .with_shortcut("Alt+P")
+                        .with_enabled(caps.has_doc),
+                    Some(PreviewCmd::Print),
                 ),
                 (MenuItem::Separator, None),
                 (
@@ -2160,6 +2310,19 @@ mod tests {
             menus[0].items.last(),
             Some(MenuItem::Action { enabled: true, .. })
         ));
+        // Page Setup and Print (Alt+P) are disabled when no doc is open
+        assert!(matches!(
+            &menus[0].items[7],
+            MenuItem::Action { enabled: false, .. }
+        ));
+        assert!(matches!(
+            &menus[0].items[8],
+            MenuItem::Action {
+                enabled: false,
+                shortcut: Some(sc),
+                ..
+            } if sc == "Alt+P"
+        ));
 
         // Multi-page PDF enables Two Pages, Delete Page, and shows active checkmarks
         let pdf_caps = MenuCapabilities {
@@ -2180,6 +2343,18 @@ mod tests {
             adjust_open: false,
         };
         let (pdf_menus, _) = build_menu_spec(pdf_caps, |s| s.to_string());
+        assert!(matches!(
+            &pdf_menus[0].items[7],
+            MenuItem::Action { enabled: true, .. }
+        ));
+        assert!(matches!(
+            &pdf_menus[0].items[8],
+            MenuItem::Action {
+                enabled: true,
+                shortcut: Some(sc),
+                ..
+            } if sc == "Alt+P"
+        ));
         assert!(matches!(
             &pdf_menus[2].items[0],
             MenuItem::Action {
