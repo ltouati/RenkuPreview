@@ -12,7 +12,7 @@ use renku_kit::HaikuTheme;
 use renku_kit::animation::{Animated, Edge, Motion, RenkuAnimateExt, Transition, ms};
 use renku_kit::{
     MenuBarState, MenuItem, TopMenu, renku_menu_bar_backdrop, renku_menu_bar_height,
-    renku_menu_bar_interactive,
+    renku_menu_bar_with_submenus,
 };
 use renku_preview::document::{
     DocumentTab, ExportFormat, OutlineItem, PageSlot, SidebarMode, ViewMode,
@@ -20,6 +20,7 @@ use renku_preview::document::{
 use renku_preview::i18n::Catalog;
 use renku_preview::markup::{Annotation, AnnotationKind};
 use renku_preview::open_dialog::{show_native_open_dialog, show_native_save_dialog};
+use renku_preview::recent::RecentDocuments;
 use renku_preview::render::{
     MAX_FILE_BYTES, MAX_RASTER_DIM, RasterPage, decode_raster_image, pdf_page_count,
     read_regular_bounded, render_pdf_page,
@@ -38,6 +39,8 @@ const MAX_MAIN_IMAGE_CACHE: usize = 8;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewCmd {
     Open,
+    OpenRecent(usize),
+    ClearRecent,
     CloseTab,
     Export(ExportFormat),
     PageSetup,
@@ -103,6 +106,8 @@ pub struct PreviewView {
     next_tab_id: u64,
     dialog_open: bool,
     open_menu: Option<usize>,
+    open_submenu: Option<usize>,
+    recent_docs: RecentDocuments,
     sidebar_open: bool,
     sidebar_user_override: bool,
     sidebar_mode: SidebarMode,
@@ -141,11 +146,18 @@ impl PreviewView {
         focus_handle.focus(window, cx);
         let mut tabs = Vec::new();
         let mut next_tab_id = 1u64;
+        let mut recent_docs = RecentDocuments::load_default();
+        let mut recorded_any = false;
         for path in files {
-            if let Some(rt) = Self::open_file_tab(next_tab_id, path) {
+            if let Some(rt) = Self::open_file_tab(next_tab_id, path.clone()) {
+                recent_docs.record(path);
+                recorded_any = true;
                 tabs.push(rt);
                 next_tab_id += 1;
             }
+        }
+        if recorded_any {
+            recent_docs.save_default();
         }
         let initial_sidebar = tabs.first().is_some_and(|rt| rt.tab.page_count() > 1);
 
@@ -158,6 +170,8 @@ impl PreviewView {
             next_tab_id,
             dialog_open: false,
             open_menu: None,
+            open_submenu: None,
+            recent_docs,
             sidebar_open: initial_sidebar,
             sidebar_user_override: false,
             sidebar_mode: SidebarMode::Thumbnails,
@@ -224,17 +238,14 @@ impl PreviewView {
                         let mut opened = 0usize;
                         let mut failed = 0usize;
                         for path in paths {
-                            let id = view.next_tab_id;
-                            if let Some(rt) = Self::open_file_tab(id, path) {
-                                view.tabs.push(rt);
-                                view.next_tab_id += 1;
-                                view.active_tab = view.tabs.len() - 1;
+                            if view.open_or_focus_path(path) {
                                 opened += 1;
                             } else {
                                 failed += 1;
                             }
                         }
                         if opened > 0 {
+                            view.recent_docs.save_default();
                             view.sync_sidebar_for_active_tab();
                             view.ensure_active_rendered();
                         }
@@ -250,6 +261,51 @@ impl PreviewView {
             });
         })
         .detach();
+    }
+
+    fn open_or_focus_path(&mut self, path: PathBuf) -> bool {
+        let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if let Some(idx) = self.tabs.iter().position(|rt| {
+            rt.tab
+                .path
+                .as_ref()
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()) == canonical)
+                .unwrap_or(false)
+        }) {
+            self.active_tab = idx;
+            self.recent_docs.record(canonical);
+            return true;
+        }
+        let id = self.next_tab_id;
+        if let Some(rt) = Self::open_file_tab(id, path) {
+            self.recent_docs.record(canonical);
+            self.tabs.push(rt);
+            self.next_tab_id += 1;
+            self.active_tab = self.tabs.len() - 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn open_recent_index(&mut self, recent_idx: usize, window: &mut Window) {
+        let Some(path) = self.recent_docs.entries().get(recent_idx).cloned() else {
+            return;
+        };
+        if self.open_or_focus_path(path.clone()) {
+            self.recent_docs.save_default();
+            self.cancel_rotation_anim(window);
+            self.sync_sidebar_for_active_tab();
+            self.ensure_active_rendered();
+        } else {
+            self.recent_docs.remove(&path);
+            self.recent_docs.save_default();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            self.set_toast(format!("Could not open {name} — removed from recent documents"));
+        }
     }
 
     fn open_file_tab(id: u64, path: PathBuf) -> Option<TabRuntime> {
@@ -755,8 +811,15 @@ impl PreviewView {
 
     fn execute_cmd(&mut self, cmd: PreviewCmd, window: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
+        self.open_submenu = None;
         match cmd {
             PreviewCmd::Open => self.open_file_dialog(cx),
+            PreviewCmd::OpenRecent(idx) => self.open_recent_index(idx, window),
+            PreviewCmd::ClearRecent => {
+                self.recent_docs.clear();
+                self.recent_docs.save_default();
+                self.set_toast("Cleared recent documents");
+            }
             PreviewCmd::CloseTab => {
                 self.cancel_rotation_anim(window);
                 self.close_tab_at(self.active_tab);
@@ -913,6 +976,7 @@ impl PreviewView {
         if key == "escape" {
             if self.open_menu.is_some() {
                 self.open_menu = None;
+                self.open_submenu = None;
                 cx.notify();
                 return;
             }
@@ -1032,9 +1096,33 @@ struct PreviewPalette {
 }
 
 type MenuEntryRow = (MenuItem, Option<PreviewCmd>);
-type MenuSpec = (Vec<TopMenu>, Vec<Vec<Option<PreviewCmd>>>);
+type MenuSpec = (
+    Vec<TopMenu>,
+    Vec<Vec<Option<PreviewCmd>>>,
+    Vec<Option<PreviewCmd>>,
+);
 
-fn build_menu_spec(caps: MenuCapabilities, tr: impl Fn(&str) -> String) -> MenuSpec {
+fn build_menu_spec(
+    caps: MenuCapabilities,
+    recent_labels: &[String],
+    tr: impl Fn(&str) -> String,
+) -> MenuSpec {
+    let mut recent_items = Vec::new();
+    let mut recent_cmds = Vec::new();
+    if recent_labels.is_empty() {
+        recent_items.push(MenuItem::disabled(tr("No Recent Documents")));
+        recent_cmds.push(None);
+    } else {
+        for (i, label) in recent_labels.iter().enumerate() {
+            recent_items.push(MenuItem::action(label.clone()));
+            recent_cmds.push(Some(PreviewCmd::OpenRecent(i)));
+        }
+        recent_items.push(MenuItem::Separator);
+        recent_cmds.push(None);
+        recent_items.push(MenuItem::action(tr("Clear Recent")));
+        recent_cmds.push(Some(PreviewCmd::ClearRecent));
+    }
+
     let entries: Vec<(String, Vec<MenuEntryRow>)> = vec![
         (
             tr("File"),
@@ -1043,6 +1131,7 @@ fn build_menu_spec(caps: MenuCapabilities, tr: impl Fn(&str) -> String) -> MenuS
                     MenuItem::action(tr("Open…")).with_shortcut("Alt+O"),
                     Some(PreviewCmd::Open),
                 ),
+                (MenuItem::submenu(tr("Open Recent"), recent_items), None),
                 (
                     MenuItem::action(tr("Close Tab"))
                         .with_shortcut("Alt+W")
@@ -1243,7 +1332,7 @@ fn build_menu_spec(caps: MenuCapabilities, tr: impl Fn(&str) -> String) -> MenuS
         top_menus.push(TopMenu::new(title, items));
         cmd_table.push(cmds);
     }
-    (top_menus, cmd_table)
+    (top_menus, cmd_table, recent_cmds)
 }
 
 fn compute_page_display_size(
@@ -1322,19 +1411,25 @@ impl Render for PreviewView {
 
         // Haiku Menu Bar (File | Edit | View | Tools)
         let caps = self.capabilities();
-        let (top_menus, cmd_table) = build_menu_spec(caps, |k| self.tr(k));
+        let recent_labels = self.recent_docs.display_labels();
+        let (top_menus, cmd_table, recent_cmds) =
+            build_menu_spec(caps, &recent_labels, |k| self.tr(k));
         let menu_bar_state = MenuBarState {
             menus: top_menus,
             open_menu: self.open_menu,
         };
         let entity_toggle = cx.entity().clone();
         let entity_hover = cx.entity().clone();
+        let entity_sub_hover = cx.entity().clone();
         let entity_select = cx.entity().clone();
+        let entity_sub_select = cx.entity().clone();
         let entity_dismiss = cx.entity().clone();
         let cmd_table = Arc::new(cmd_table);
-        let menu_bar = renku_menu_bar_interactive(
+        let recent_cmds = Arc::new(recent_cmds);
+        let menu_bar = renku_menu_bar_with_submenus(
             &self.theme,
             &menu_bar_state,
+            self.open_submenu,
             move |menu_idx, _ev, _window, app| {
                 entity_toggle.update(app, |this, cx| {
                     this.open_menu = if this.open_menu == Some(menu_idx) {
@@ -1342,6 +1437,7 @@ impl Render for PreviewView {
                     } else {
                         Some(menu_idx)
                     };
+                    this.open_submenu = None;
                     cx.notify();
                 });
             },
@@ -1349,6 +1445,15 @@ impl Render for PreviewView {
                 entity_hover.update(app, |this, cx| {
                     if this.open_menu.is_some() && this.open_menu != Some(menu_idx) {
                         this.open_menu = Some(menu_idx);
+                        this.open_submenu = None;
+                        cx.notify();
+                    }
+                });
+            },
+            move |sub_idx, _window, app| {
+                entity_sub_hover.update(app, |this, cx| {
+                    if this.open_submenu != sub_idx {
+                        this.open_submenu = sub_idx;
                         cx.notify();
                     }
                 });
@@ -1364,6 +1469,19 @@ impl Render for PreviewView {
                         this.execute_cmd(c, window, cx);
                     } else {
                         this.open_menu = None;
+                        this.open_submenu = None;
+                        cx.notify();
+                    }
+                });
+            },
+            move |_menu_idx, _item_idx, sub_idx, _ev, window, app| {
+                let cmd = recent_cmds.get(sub_idx).copied().flatten();
+                entity_sub_select.update(app, |this, cx| {
+                    if let Some(c) = cmd {
+                        this.execute_cmd(c, window, cx);
+                    } else {
+                        this.open_menu = None;
+                        this.open_submenu = None;
                         cx.notify();
                     }
                 });
@@ -1375,6 +1493,7 @@ impl Render for PreviewView {
             move |_ev, _window, app| {
                 entity_dismiss.update(app, |this, cx| {
                     this.open_menu = None;
+                    this.open_submenu = None;
                     cx.notify();
                 });
             },
@@ -2284,7 +2403,7 @@ mod tests {
             markup_open: false,
             adjust_open: false,
         };
-        let (menus, cmds) = build_menu_spec(empty_caps, |s| s.to_string());
+        let (menus, cmds, empty_recent_cmds) = build_menu_spec(empty_caps, &[], |s| s.to_string());
         assert_eq!(menus.len(), 4);
         assert_eq!(
             menus.iter().map(|m| m.title.as_str()).collect::<Vec<_>>(),
@@ -2293,7 +2412,8 @@ mod tests {
         for (m, c) in menus.iter().zip(cmds.iter()) {
             assert_eq!(m.items.len(), c.len());
         }
-        // Open and Quit stay enabled even with no doc; Close Tab and Export are disabled
+        assert_eq!(empty_recent_cmds, vec![None]);
+        // Open, Open Recent submenu, and Quit stay enabled even with no doc; Close Tab and Export are disabled
         assert!(matches!(
             &menus[0].items[0],
             MenuItem::Action {
@@ -2304,6 +2424,10 @@ mod tests {
         ));
         assert!(matches!(
             &menus[0].items[1],
+            MenuItem::Submenu { enabled: true, items, .. } if items.len() == 1
+        ));
+        assert!(matches!(
+            &menus[0].items[2],
             MenuItem::Action { enabled: false, .. }
         ));
         assert!(matches!(
@@ -2312,11 +2436,11 @@ mod tests {
         ));
         // Page Setup and Print (Alt+P) are disabled when no doc is open
         assert!(matches!(
-            &menus[0].items[7],
+            &menus[0].items[8],
             MenuItem::Action { enabled: false, .. }
         ));
         assert!(matches!(
-            &menus[0].items[8],
+            &menus[0].items[9],
             MenuItem::Action {
                 enabled: false,
                 shortcut: Some(sc),
@@ -2324,7 +2448,7 @@ mod tests {
             } if sc == "Alt+P"
         ));
 
-        // Multi-page PDF enables Two Pages, Delete Page, and shows active checkmarks
+        // Multi-page PDF enables Two Pages, Delete Page, shows active checkmarks, and populates Open Recent
         let pdf_caps = MenuCapabilities {
             has_doc: true,
             is_multi_page: true,
@@ -2342,13 +2466,27 @@ mod tests {
             markup_open: true,
             adjust_open: false,
         };
-        let (pdf_menus, _) = build_menu_spec(pdf_caps, |s| s.to_string());
+        let recents = vec!["a.pdf".to_string(), "b.jpg".to_string()];
+        let (pdf_menus, _, recent_cmds) = build_menu_spec(pdf_caps, &recents, |s| s.to_string());
+        assert_eq!(
+            recent_cmds,
+            vec![
+                Some(PreviewCmd::OpenRecent(0)),
+                Some(PreviewCmd::OpenRecent(1)),
+                None,
+                Some(PreviewCmd::ClearRecent),
+            ]
+        );
         assert!(matches!(
-            &pdf_menus[0].items[7],
-            MenuItem::Action { enabled: true, .. }
+            &pdf_menus[0].items[1],
+            MenuItem::Submenu { enabled: true, items, .. } if items.len() == 4
         ));
         assert!(matches!(
             &pdf_menus[0].items[8],
+            MenuItem::Action { enabled: true, .. }
+        ));
+        assert!(matches!(
+            &pdf_menus[0].items[9],
             MenuItem::Action {
                 enabled: true,
                 shortcut: Some(sc),
