@@ -17,7 +17,6 @@ fn print_help() {
     println!("RenkuPreview — Apercu-class PDF & Image Viewer for RenkuOS");
     println!();
     println!("Usage: renku-preview [options] [files...]");
-    println!("  --demo                Open built-in multi-page PDF & image demo tabs");
     println!("  --dark / --light      Force Dark or Light theme");
     println!("  --locale <locale>     Override locale");
     println!("  -h, --help            Show this help message");
@@ -25,7 +24,6 @@ fn print_help() {
 
 fn main() -> ExitCode {
     let mut files = Vec::new();
-    let mut demo_mode = false;
     let mut force_dark: Option<bool> = None;
     let mut locale_override: Option<String> = None;
 
@@ -36,7 +34,6 @@ fn main() -> ExitCode {
                 print_help();
                 return ExitCode::SUCCESS;
             }
-            "--demo" => demo_mode = true,
             "--dark" => force_dark = Some(true),
             "--light" => force_dark = Some(false),
             "--locale" => locale_override = args.next(),
@@ -75,7 +72,7 @@ fn main() -> ExitCode {
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
-            cx.new(|cx| PreviewView::new(theme, catalog, files, demo_mode, window, cx))
+            cx.new(|cx| PreviewView::new(theme, catalog, files, window, cx))
         })
         .detach();
     });

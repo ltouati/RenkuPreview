@@ -14,9 +14,10 @@ use renku_preview::document::{
 };
 use renku_preview::i18n::Catalog;
 use renku_preview::markup::{Annotation, AnnotationKind};
+use renku_preview::open_dialog::show_native_open_dialog;
 use renku_preview::render::{
-    MAX_FILE_BYTES, RasterPage, decode_raster_image, generate_demo_page, pdf_page_count,
-    read_regular_bounded, render_pdf_page,
+    MAX_FILE_BYTES, RasterPage, decode_raster_image, pdf_page_count, read_regular_bounded,
+    render_pdf_page,
 };
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -41,6 +42,8 @@ pub struct PreviewView {
     catalog: Catalog,
     tabs: Vec<TabRuntime>,
     active_tab: usize,
+    next_tab_id: u64,
+    dialog_open: bool,
     sidebar_open: bool,
     sidebar_mode: SidebarMode,
     markup_open: bool,
@@ -57,21 +60,18 @@ impl PreviewView {
         theme: HaikuTheme,
         catalog: Catalog,
         files: Vec<PathBuf>,
-        demo_mode: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let mut tabs = Vec::new();
-        for (i, path) in files.into_iter().enumerate() {
-            if let Some(rt) = Self::open_file_tab((i + 1) as u64, path) {
+        let mut next_tab_id = 1u64;
+        for path in files {
+            if let Some(rt) = Self::open_file_tab(next_tab_id, path) {
                 tabs.push(rt);
+                next_tab_id += 1;
             }
-        }
-        if tabs.is_empty() || demo_mode {
-            tabs.push(Self::build_demo_pdf_tab(100));
-            tabs.push(Self::build_demo_image_tab(101));
         }
 
         let mut view = Self {
@@ -80,9 +80,11 @@ impl PreviewView {
             catalog,
             tabs,
             active_tab: 0,
+            next_tab_id,
+            dialog_open: false,
             sidebar_open: true,
             sidebar_mode: SidebarMode::Thumbnails,
-            markup_open: true,
+            markup_open: false,
             adjust_open: false,
             search_open: false,
             search_query: String::new(),
@@ -90,8 +92,57 @@ impl PreviewView {
             active_color: 0xFFE066,
             toast: None,
         };
-        view.ensure_active_rendered();
+        if view.tabs.is_empty() {
+            // Opened without a file: immediately show the native Open File dialog.
+            view.open_file_dialog(cx);
+        } else {
+            view.ensure_active_rendered();
+        }
         view
+    }
+
+    fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.dialog_open {
+            return;
+        }
+        self.dialog_open = true;
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { show_native_open_dialog() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.dialog_open = false;
+                match result {
+                    Ok(paths) => {
+                        let mut opened = 0usize;
+                        let mut failed = 0usize;
+                        for path in paths {
+                            let id = view.next_tab_id;
+                            if let Some(rt) = Self::open_file_tab(id, path) {
+                                view.tabs.push(rt);
+                                view.next_tab_id += 1;
+                                view.active_tab = view.tabs.len() - 1;
+                                opened += 1;
+                            } else {
+                                failed += 1;
+                            }
+                        }
+                        if opened > 0 {
+                            view.ensure_active_rendered();
+                        }
+                        if failed > 0 {
+                            view.set_toast(format!(
+                                "Could not open {failed} file(s) — select a valid PDF or image"
+                            ));
+                        }
+                    }
+                    Err(e) => view.set_toast(e),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn open_file_tab(id: u64, path: PathBuf) -> Option<TabRuntime> {
@@ -150,92 +201,6 @@ impl PreviewView {
                 main_images: HashMap::new(),
                 main_image_order: VecDeque::new(),
             })
-        }
-    }
-
-    fn build_demo_pdf_tab(id: u64) -> TabRuntime {
-        let titles = [
-            "1. RenkuOS Desktop Architecture",
-            "2. GPUI & Venus Hardware Pipeline",
-            "3. Animation & Motion Language",
-            "4. Security & Sandboxing Model",
-        ];
-        let pages: Vec<PageSlot> = titles
-            .iter()
-            .enumerate()
-            .map(|(i, t)| PageSlot {
-                source_index: i,
-                rotation_deg: 0,
-                label: format!("Page {}", i + 1),
-                searchable_text: format!("{t} RenkuOS Phase 2 Apercu Preview"),
-            })
-            .collect();
-        let mut tab = DocumentTab::new(id, "RenkuOS_Architecture_Spec.pdf".into(), None, true, pages);
-        tab.outline = titles
-            .iter()
-            .enumerate()
-            .map(|(i, t)| OutlineItem {
-                title: (*t).to_string(),
-                page_index: i,
-                level: 0,
-            })
-            .collect();
-        // Pre-populate a realistic sample highlight & sticky note on page 1
-        tab.add_annotation(Annotation {
-            id: 0,
-            page_source_index: 0,
-            kind: AnnotationKind::Highlight,
-            x: 0.08,
-            y: 0.25,
-            w: 0.62,
-            h: 0.04,
-            color_rgb: 0xFFE066,
-            text: "Key GPUI frame budget target: 16.6ms".into(),
-        });
-        tab.add_annotation(Annotation {
-            id: 0,
-            page_source_index: 0,
-            kind: AnnotationKind::StickyNote,
-            x: 0.72,
-            y: 0.34,
-            w: 0.22,
-            h: 0.11,
-            color_rgb: 0xFFF3B0,
-            text: "Verified on Iris Pro P5200".into(),
-        });
-
-        let mut raster_pages = HashMap::new();
-        for i in 0..titles.len() {
-            raster_pages.insert(i, generate_demo_page(i, 640, 840));
-        }
-
-        TabRuntime {
-            tab,
-            pdf_bytes: None,
-            raster_pages,
-            thumb_images: HashMap::new(),
-            main_images: HashMap::new(),
-            main_image_order: VecDeque::new(),
-        }
-    }
-
-    fn build_demo_image_tab(id: u64) -> TabRuntime {
-        let pages = vec![PageSlot {
-            source_index: 0,
-            rotation_deg: 0,
-            label: "Wallpaper".into(),
-            searchable_text: "RenkuOS Sunset Wallpaper PNG".into(),
-        }];
-        let tab = DocumentTab::new(id, "Renku_Wallpaper_2x.png".into(), None, false, pages);
-        let mut raster_pages = HashMap::new();
-        raster_pages.insert(0, generate_demo_page(2, 800, 520));
-        TabRuntime {
-            tab,
-            pdf_bytes: None,
-            raster_pages,
-            thumb_images: HashMap::new(),
-            main_images: HashMap::new(),
-            main_image_order: VecDeque::new(),
         }
     }
 
@@ -402,6 +367,11 @@ impl PreviewView {
         if key == "escape" {
             self.search_open = false;
             self.search_query.clear();
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "o" {
+            self.open_file_dialog(cx);
             cx.notify();
             return;
         }
@@ -604,6 +574,24 @@ impl Render for PreviewView {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("btn-open")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(rgb(pal.accent))
+                            .text_xs()
+                            .text_color(rgb(0xFFFFFF))
+                            .bg(rgb(pal.accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_file_dialog(cx);
+                                cx.notify();
+                            }))
+                            .child(self.catalog.tr("Open…").to_string()),
+                    )
                     .child(self.toolbar_btn("btn-sidebar", self.catalog.tr("Sidebar"), self.sidebar_open, pal, cx, |this| {
                         this.sidebar_open = !this.sidebar_open;
                     }))
@@ -1011,19 +999,98 @@ impl Render for PreviewView {
             }
         }
 
+        let has_doc = !self.tabs.is_empty();
         let status_msg = self
             .toast
             .as_ref()
             .map(|(s, _)| s.clone())
             .unwrap_or_else(|| {
-                format!(
-                    "Page {} of {}  •  Zoom {}%  •  Rotation {}°",
-                    cur_page + 1,
-                    total_pages.max(1),
-                    zoom_pct,
-                    cur_rot
-                )
+                if has_doc {
+                    format!(
+                        "Page {} of {}  •  Zoom {}%  •  Rotation {}°",
+                        cur_page + 1,
+                        total_pages.max(1),
+                        zoom_pct,
+                        cur_rot
+                    )
+                } else {
+                    "No document open  •  Press Ctrl+O to open a PDF or image".into()
+                }
             });
+
+        let workspace = if has_doc {
+            div()
+                .flex_1()
+                .w_full()
+                .flex()
+                .overflow_hidden()
+                .children(sidebar)
+                .child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .bg(rgb(pal.canvas))
+                        .p(px(20.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(16.0))
+                        .overflow_hidden()
+                        .children(canvas_pages),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .w_full()
+                .bg(rgb(pal.canvas))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(420.0))
+                        .p(px(28.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(pal.surface))
+                        .border_1()
+                        .border_color(rgb(pal.border))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_base()
+                                .text_color(rgb(pal.text))
+                                .child("Open a PDF or Image"),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child("Supported formats: PDF • PNG • JPEG • WebP • GIF • BMP"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-empty-open")
+                                .mt(px(4.0))
+                                .px(px(18.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(rgb(pal.accent))
+                                .text_color(rgb(0xFFFFFF))
+                                .text_xs()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_file_dialog(cx);
+                                    cx.notify();
+                                }))
+                                .child(self.catalog.tr("Open File…").to_string()),
+                        ),
+                )
+                .into_any_element()
+        };
 
         div()
             .size_full()
@@ -1033,32 +1100,12 @@ impl Render for PreviewView {
             .flex()
             .flex_col()
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(tab_bar)
+            .children(has_doc.then_some(tab_bar))
             .child(toolbar)
-            .children(markup_bar)
-            .children(adjust_bar)
-            .children(search_bar)
-            .child(
-                div()
-                    .flex_1()
-                    .w_full()
-                    .flex()
-                    .overflow_hidden()
-                    .children(sidebar)
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .bg(rgb(pal.canvas))
-                            .p(px(20.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(16.0))
-                            .overflow_hidden()
-                            .children(canvas_pages),
-                    ),
-            )
+            .children(has_doc.then_some(markup_bar).flatten())
+            .children(has_doc.then_some(adjust_bar).flatten())
+            .children(has_doc.then_some(search_bar).flatten())
+            .child(workspace)
             .child(
                 div()
                     .w_full()

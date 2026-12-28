@@ -244,70 +244,17 @@ pub fn decode_raster_image(bytes: &[u8]) -> Result<RasterPage, String> {
     })
 }
 
-/// Generate a crisp high-contrast synthetic document page for `--demo` mode so
-/// RenkuPreview showcases multi-page thumbnails, markup, and zoom cleanly.
-pub fn generate_demo_page(page_num: usize, width: u32, height: u32) -> RasterPage {
-    let width = width.clamp(64, MAX_RASTER_DIM);
-    let height = height.clamp(64, MAX_RASTER_DIM);
-    let mut rgba = vec![252u8; (width as usize) * (height as usize) * 4];
-    let accent = match page_num % 3 {
-        0 => [47u8, 124, 246],
-        1 => [46, 158, 91],
-        _ => [217, 130, 24],
-    };
-
-    let fill_rect = |buf: &mut [u8], x0: u32, y0: u32, w: u32, h: u32, col: [u8; 3]| {
-        for y in y0..y0.saturating_add(h).min(height) {
-            for x in x0..x0.saturating_add(w).min(width) {
-                let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
-                buf[idx] = col[0];
-                buf[idx + 1] = col[1];
-                buf[idx + 2] = col[2];
-                buf[idx + 3] = 255;
-            }
-        }
-    };
-
-    // Header accent bar
-    fill_rect(&mut rgba, 0, 0, width, height / 14, accent);
-    // Title block
-    fill_rect(&mut rgba, width / 12, height / 9, (width * 2) / 3, height / 36, [34, 38, 46]);
-    fill_rect(&mut rgba, width / 12, height / 6, width / 2, height / 52, [110, 118, 130]);
-
-    // Simulated crisp body text lines
-    let mut y = height / 4;
-    for line in 0..14 {
-        let w = if line % 5 == 4 {
-            (width * 5) / 10
-        } else {
-            (width * 10) / 12
-        };
-        fill_rect(&mut rgba, width / 12, y, w, (height / 85).max(3), [72, 78, 88]);
-        y += height / 28;
-        if line == 4 {
-            // Embedded chart/figure block
-            fill_rect(&mut rgba, width / 12, y, (width * 10) / 12, height / 6, [236, 241, 248]);
-            for bar in 0..6 {
-                let bh = ((height / 8) * (bar + 2)) / 7;
-                let bx = width / 8 + bar * (width / 8);
-                let by = y + height / 6 - bh - 8;
-                fill_rect(&mut rgba, bx, by, width / 14, bh, accent);
-            }
-            y += height / 6 + height / 24;
-        }
-    }
-
-    RasterPage { width, height, rgba }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn demo_page_generates_and_exports_png() {
-        let page = generate_demo_page(0, 320, 420);
-        assert_eq!(page.rgba.len(), 320 * 420 * 4);
+    fn raster_page_exports_valid_png() {
+        let page = RasterPage {
+            width: 32,
+            height: 24,
+            rgba: vec![180u8; 32 * 24 * 4],
+        };
         let dir = std::env::temp_dir().join(format!("renku_preview_exp_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
