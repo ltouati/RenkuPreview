@@ -1,9 +1,46 @@
 1	en	application/x-vnd.RenkuOS-Preview	0
+File	Preview		File
+Edit	Preview		Edit
+View	Preview		View
+Tools	Preview		Tools
 Open…	Preview		Open…
 Open File…	Preview		Open File…
+Close Tab	Preview		Close Tab
+Export as PNG…	Preview		Export as PNG…
+Export as JPEG…	Preview		Export as JPEG…
+Export as WebP…	Preview		Export as WebP…
+Quit	Preview		Quit
+Undo	Preview		Undo
+Redo	Preview		Redo
+Find…	Preview		Find…
+Move Page Up	Preview		Move Page Up
+Move Page Down	Preview		Move Page Down
+Delete Page	Preview		Delete Page
 Sidebar	Preview		Sidebar
-Fit	Preview		Fit
-Markup	Preview		Markup
-Adjust	Preview		Adjust
-Search	Preview		Search
-Export PNG	Preview		Export PNG
+Thumbnails	Preview		Thumbnails
+Outline	Preview		Outline
+Single Page	Preview		Single Page
+Two Pages	Preview		Two Pages
+Zoom In	Preview		Zoom In
+Zoom Out	Preview		Zoom Out
+Actual Size	Preview		Actual Size
+Previous Page	Preview		Previous Page
+Next Page	Preview		Next Page
+Rotate Left	Preview		Rotate Left
+Rotate Right	Preview		Rotate Right
+Flip Horizontal	Preview		Flip Horizontal
+Flip Vertical	Preview		Flip Vertical
+Markup Toolbar	Preview		Markup Toolbar
+Adjust Color	Preview		Adjust Color
+Exposure	Preview		Exposure
+Contrast	Preview		Contrast
+Saturation	Preview		Saturation
+Reset	Preview		Reset
+Find:	Preview		Find:
+Type to search pages…	Preview		Type to search pages…
+Prev	Preview		Prev
+Next	Preview		Next
+Click page to place	Preview		Click page to place
+Open a PDF or Image	Preview		Open a PDF or Image
+Supported formats: PDF • PNG • JPEG • WebP • GIF • BMP	Preview		Supported formats: PDF • PNG • JPEG • WebP • GIF • BMP
+No document open  •  Press Alt+O to open a PDF or image	Preview		No document open  •  Press Alt+O to open a PDF or image

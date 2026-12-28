@@ -65,14 +65,19 @@ fn main() -> ExitCode {
             theme.bold_font_size = sys_bold;
         }
         let ui_scale = (theme.plain_font_size / 12.0).clamp(1.0, 2.0);
-        let bounds = Bounds::centered(
-            None,
-            size(
-                px((1120.0 * ui_scale).round().min(1680.0)),
-                px((740.0 * ui_scale).round().min(1080.0)),
-            ),
-            cx,
-        );
+        let (max_w, max_h) = cx
+            .primary_display()
+            .map(|d| {
+                let sz = d.bounds().size;
+                (
+                    (f32::from(sz.width) - 48.0).max(520.0),
+                    (f32::from(sz.height) - 96.0).max(400.0),
+                )
+            })
+            .unwrap_or((960.0, 660.0));
+        let win_w = (1080.0 * ui_scale).round().min(max_w);
+        let win_h = (720.0 * ui_scale).round().min(max_h);
+        let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {

@@ -83,11 +83,25 @@ pub fn show_native_open_dialog() -> Result<Vec<PathBuf>, String> {
 
 /// Open Haiku's native Save `BFilePanel` via `/boot/system/bin/filepanel -s`.
 /// Returns `Ok(None)` if cancelled.
-pub fn show_native_save_dialog(default_name: &str) -> Result<Option<PathBuf>, String> {
+pub fn show_native_save_dialog(
+    title: &str,
+    default_name: &str,
+) -> Result<Option<PathBuf>, String> {
     let bin = Path::new(FILEPANEL_BIN);
     if !bin.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return Err("Native file panel (/boot/system/bin/filepanel) is unavailable".into());
     }
+    let safe_title: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let trimmed_title = safe_title.trim();
+    let panel_title = if trimmed_title.is_empty() || trimmed_title.starts_with('-') {
+        "Export"
+    } else {
+        trimmed_title
+    };
     let safe_name: String = default_name
         .chars()
         .filter(|c| !c.is_control() && *c != '/' && *c != '\\')
@@ -96,9 +110,9 @@ pub fn show_native_save_dialog(default_name: &str) -> Result<Option<PathBuf>, St
     let mut cmd = Command::new(bin);
     cmd.arg("-s")
         .arg("-t")
-        .arg("Export PNG")
+        .arg(panel_title)
         .arg("-n")
-        .arg(if safe_name.is_empty() {
+        .arg(if safe_name.is_empty() || safe_name.starts_with('-') {
             "export.png"
         } else {
             &safe_name

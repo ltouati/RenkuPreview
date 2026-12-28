@@ -1,9 +1,46 @@
 1	es	application/x-vnd.RenkuOS-Preview	0
+File	Preview		Archivo
+Edit	Preview		Editar
+View	Preview		Ver
+Tools	Preview		Herramientas
 Open…	Preview		Abrir…
 Open File…	Preview		Abrir archivo…
+Close Tab	Preview		Cerrar pestaña
+Export as PNG…	Preview		Exportar como PNG…
+Export as JPEG…	Preview		Exportar como JPEG…
+Export as WebP…	Preview		Exportar como WebP…
+Quit	Preview		Salir
+Undo	Preview		Deshacer
+Redo	Preview		Rehacer
+Find…	Preview		Buscar…
+Move Page Up	Preview		Subir página
+Move Page Down	Preview		Bajar página
+Delete Page	Preview		Eliminar página
 Sidebar	Preview		Barra lateral
-Fit	Preview		Ajustar
-Markup	Preview		Marcación
-Adjust	Preview		Ajustar imagen
-Search	Preview		Buscar
-Export PNG	Preview		Exportar PNG
+Thumbnails	Preview		Miniaturas
+Outline	Preview		Índice
+Single Page	Preview		Una página
+Two Pages	Preview		Dos páginas
+Zoom In	Preview		Acercar
+Zoom Out	Preview		Alejar
+Actual Size	Preview		Tamaño real
+Previous Page	Preview		Página anterior
+Next Page	Preview		Página siguiente
+Rotate Left	Preview		Girar a la izquierda
+Rotate Right	Preview		Girar a la derecha
+Flip Horizontal	Preview		Voltear horizontalmente
+Flip Vertical	Preview		Voltear verticalmente
+Markup Toolbar	Preview		Barra de marcado
+Adjust Color	Preview		Ajustar color
+Exposure	Preview		Exposición
+Contrast	Preview		Contraste
+Saturation	Preview		Saturación
+Reset	Preview		Restablecer
+Find:	Preview		Buscar:
+Type to search pages…	Preview		Escribe para buscar páginas…
+Prev	Preview		Ant.
+Next	Preview		Sig.
+Click page to place	Preview		Haz clic en la página para colocar
+Open a PDF or Image	Preview		Abrir un PDF o imagen
+Supported formats: PDF • PNG • JPEG • WebP • GIF • BMP	Preview		Formatos compatibles: PDF • PNG • JPEG • WebP • GIF • BMP
+No document open  •  Press Alt+O to open a PDF or image	Preview		Ningún documento abierto  •  Pulsa Alt+O para abrir un PDF o imagen

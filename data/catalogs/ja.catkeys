@@ -1,9 +1,46 @@
 1	ja	application/x-vnd.RenkuOS-Preview	0
+File	Preview		ファイル
+Edit	Preview		編集
+View	Preview		表示
+Tools	Preview		ツール
 Open…	Preview		開く…
 Open File…	Preview		ファイルを開く…
+Close Tab	Preview		タブを閉じる
+Export as PNG…	Preview		PNGとして書き出す…
+Export as JPEG…	Preview		JPEGとして書き出す…
+Export as WebP…	Preview		WebPとして書き出す…
+Quit	Preview		終了
+Undo	Preview		元に戻す
+Redo	Preview		やり直す
+Find…	Preview		検索…
+Move Page Up	Preview		ページを上へ移動
+Move Page Down	Preview		ページを下へ移動
+Delete Page	Preview		ページを削除
 Sidebar	Preview		サイドバー
-Fit	Preview		画面に合わせる
-Markup	Preview		マークアップ
-Adjust	Preview		画像調整
-Search	Preview		検索
-Export PNG	Preview		PNG書き出し
+Thumbnails	Preview		サムネイル
+Outline	Preview		アウトライン
+Single Page	Preview		単一ページ
+Two Pages	Preview		見開き表示
+Zoom In	Preview		拡大
+Zoom Out	Preview		縮小
+Actual Size	Preview		実際のサイズ
+Previous Page	Preview		前のページ
+Next Page	Preview		次のページ
+Rotate Left	Preview		左に回転
+Rotate Right	Preview		右に回転
+Flip Horizontal	Preview		左右反転
+Flip Vertical	Preview		上下反転
+Markup Toolbar	Preview		マークアップバー
+Adjust Color	Preview		カラー調整
+Exposure	Preview		露出
+Contrast	Preview		コントラスト
+Saturation	Preview		彩度
+Reset	Preview		リセット
+Find:	Preview		検索:
+Type to search pages…	Preview		ページを検索…
+Prev	Preview		前へ
+Next	Preview		次へ
+Click page to place	Preview		ページをクリックして配置
+Open a PDF or Image	Preview		PDFまたは画像を開く
+Supported formats: PDF • PNG • JPEG • WebP • GIF • BMP	Preview		対応形式: PDF • PNG • JPEG • WebP • GIF • BMP
+No document open  •  Press Alt+O to open a PDF or image	Preview		ドキュメントが開かれていません  •  Alt+OでPDFまたは画像を開く

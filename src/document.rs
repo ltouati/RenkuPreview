@@ -29,6 +29,24 @@ pub enum ExportFormat {
     Webp,
 }
 
+impl ExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "png",
+            ExportFormat::Jpeg => "jpg",
+            ExportFormat::Webp => "webp",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Png => "PNG",
+            ExportFormat::Jpeg => "JPEG",
+            ExportFormat::Webp => "WebP",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImageAdjustments {
     pub exposure: f32,   // -1.0..=1.0
@@ -111,7 +129,7 @@ pub struct OutlineItem {
 
 #[derive(Debug, Clone)]
 pub enum UndoAction {
-    AddAnnotation(u64),
+    AddAnnotation(Annotation),
     RotatePage { slot_idx: usize, prev_deg: u16, new_deg: u16 },
     DeletePage { slot_idx: usize, slot: PageSlot },
     SwapPages { a: usize, b: usize },
@@ -214,9 +232,17 @@ impl DocumentTab {
         let id = self.next_annot_id;
         self.next_annot_id += 1;
         annot.id = id;
-        self.annotations.push(annot);
-        self.push_undo(UndoAction::AddAnnotation(id));
+        self.annotations.push(annot.clone());
+        self.push_undo(UndoAction::AddAnnotation(annot));
         id
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
     }
 
     pub fn undo(&mut self) -> bool {
@@ -224,8 +250,8 @@ impl DocumentTab {
             return false;
         };
         match &action {
-            UndoAction::AddAnnotation(id) => {
-                self.annotations.retain(|a| a.id != *id);
+            UndoAction::AddAnnotation(annot) => {
+                self.annotations.retain(|a| a.id != annot.id);
             }
             UndoAction::RotatePage { slot_idx, prev_deg, .. } => {
                 if let Some(slot) = self.pages.get_mut(*slot_idx) {
@@ -245,6 +271,41 @@ impl DocumentTab {
             }
         }
         self.redo_stack.push(action);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(action) = self.redo_stack.pop() else {
+            return false;
+        };
+        match &action {
+            UndoAction::AddAnnotation(annot) => {
+                self.annotations.push(annot.clone());
+            }
+            UndoAction::RotatePage { slot_idx, new_deg, .. } => {
+                if let Some(slot) = self.pages.get_mut(*slot_idx) {
+                    slot.rotation_deg = *new_deg;
+                }
+            }
+            UndoAction::DeletePage { slot_idx, .. } => {
+                if self.pages.len() > 1 && *slot_idx < self.pages.len() {
+                    self.pages.remove(*slot_idx);
+                    if self.current_page >= self.pages.len() {
+                        self.current_page = self.pages.len().saturating_sub(1);
+                    }
+                }
+            }
+            UndoAction::SwapPages { a, b } => {
+                if *a < self.pages.len() && *b < self.pages.len() {
+                    self.pages.swap(*a, *b);
+                    self.current_page = *b;
+                }
+            }
+        }
+        if self.undo_stack.len() >= MAX_UNDO_DEPTH {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(action);
         true
     }
 
@@ -331,6 +392,25 @@ mod tests {
         assert_eq!(tab.annotations[0].id, id);
         assert!(tab.undo());
         assert!(tab.annotations.is_empty());
+        assert!(tab.can_redo());
+        assert!(tab.redo());
+        assert_eq!(tab.annotations.len(), 1);
+        assert_eq!(tab.annotations[0].id, id);
+        assert!(!tab.can_redo());
+
+        tab.rotate_current(90);
+        assert_eq!(tab.pages[0].rotation_deg, 90);
+        assert!(tab.undo());
+        assert_eq!(tab.pages[0].rotation_deg, 0);
+        assert!(tab.redo());
+        assert_eq!(tab.pages[0].rotation_deg, 90);
+
+        assert!(tab.delete_page(1));
+        assert_eq!(tab.page_count(), 2);
+        assert!(tab.undo());
+        assert_eq!(tab.page_count(), 3);
+        assert!(tab.redo());
+        assert_eq!(tab.page_count(), 2);
     }
 
     #[test]

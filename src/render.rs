@@ -52,15 +52,176 @@ impl RasterPage {
         }
     }
 
-    /// Convert RGBA8 into a GPUI `RenderImage` (BGRA8 frame) after applying
-    /// adjustments, burning in redactions, and applying page rotation.
-    pub fn to_gpui_image(
+    /// Returns a fast downscaled copy capped at `max_dim` on its longest edge
+    /// for silky 60 FPS interactive rotation animation.
+    pub fn downscaled(&self, max_dim: u32) -> Self {
+        let cap = max_dim.clamp(64, MAX_RASTER_DIM);
+        if self.width <= cap && self.height <= cap {
+            return self.clone();
+        }
+        let img = match ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
+            self.width,
+            self.height,
+            self.rgba.clone(),
+        ) {
+            Some(i) => image::DynamicImage::ImageRgba8(i),
+            None => return self.clone(),
+        };
+        let thumb = img.thumbnail(cap, cap).to_rgba8();
+        Self {
+            width: thumb.width(),
+            height: thumb.height(),
+            rgba: thumb.into_raw(),
+        }
+    }
+
+    /// Returns a pre-transformed (adjusted, redacted, flipped, and rotated)
+    /// downscaled `RasterPage` suitable for smooth arbitrary-angle animation.
+    pub fn animation_proxy(
         &self,
         adjustments: &ImageAdjustments,
         page_source_index: usize,
         annotations: &[Annotation],
         rotation_deg: u16,
-    ) -> Option<Arc<gpui::RenderImage>> {
+        max_dim: u32,
+    ) -> Self {
+        self.downscaled(max_dim)
+            .transformed_rgba(adjustments, page_source_index, annotations, rotation_deg)
+    }
+
+    /// Pure-Rust bilinear 2D rotation by `angle_deg` (clockwise positive) into a
+    /// tight BGRA8 `RenderImage` whose outer corners blend seamlessly with
+    /// `canvas_bg_rgb`.
+    pub fn rotated_arbitrary_to_gpui(
+        &self,
+        angle_deg: f32,
+        canvas_bg_rgb: u32,
+    ) -> Option<(Arc<gpui::RenderImage>, u32, u32)> {
+        if self.width == 0 || self.height == 0 || !angle_deg.is_finite() {
+            return None;
+        }
+        let sw = self.width as i32;
+        let sh = self.height as i32;
+        let sw_f = self.width as f32;
+        let sh_f = self.height as f32;
+        let rad = angle_deg.to_radians();
+        let cos_a = rad.cos();
+        let sin_a = rad.sin();
+
+        let out_w = ((sw_f * cos_a.abs() + sh_f * sin_a.abs() - 1e-4).ceil() as u32).clamp(1, 1024);
+        let out_h = ((sw_f * sin_a.abs() + sh_f * cos_a.abs() - 1e-4).ceil() as u32).clamp(1, 1024);
+        let bg_r = ((canvas_bg_rgb >> 16) & 0xFF) as u8;
+        let bg_g = ((canvas_bg_rgb >> 8) & 0xFF) as u8;
+        let bg_b = (canvas_bg_rgb & 0xFF) as u8;
+
+        let mut bgra = vec![0u8; (out_w as usize) * (out_h as usize) * 4];
+        let src_cx = (sw_f - 1.0) * 0.5;
+        let src_cy = (sh_f - 1.0) * 0.5;
+        let dst_cx = (out_w as f32 - 1.0) * 0.5;
+        let dst_cy = (out_h as f32 - 1.0) * 0.5;
+        let src = &self.rgba;
+        let stride = self.width as usize;
+
+        for dy in 0..out_h {
+            let py = dy as f32 - dst_cy;
+            let row_base = (dy as usize) * (out_w as usize) * 4;
+            for dx in 0..out_w {
+                let px = dx as f32 - dst_cx;
+                // Inverse clockwise rotation maps destination back into source coordinates
+                let sx = px * cos_a + py * sin_a + src_cx;
+                let sy = -px * sin_a + py * cos_a + src_cy;
+                let out_i = row_base + (dx as usize) * 4;
+
+                if sx < -0.5 || sy < -0.5 || sx > sw_f - 0.5 || sy > sh_f - 0.5 {
+                    bgra[out_i] = bg_b;
+                    bgra[out_i + 1] = bg_g;
+                    bgra[out_i + 2] = bg_r;
+                    bgra[out_i + 3] = 255;
+                    continue;
+                }
+
+                // Soft 1px edge anti-aliasing against canvas background
+                let edge_x = (sx + 0.5).min(sw_f - 0.5 - sx).clamp(0.0, 1.0);
+                let edge_y = (sy + 0.5).min(sh_f - 0.5 - sy).clamp(0.0, 1.0);
+                let cov = edge_x.min(edge_y);
+
+                let sx_c = sx.clamp(0.0, sw_f - 1.0);
+                let sy_c = sy.clamp(0.0, sh_f - 1.0);
+                let x0 = sx_c.floor() as i32;
+                let y0 = sy_c.floor() as i32;
+                let x1 = (x0 + 1).min(sw - 1);
+                let y1 = (y0 + 1).min(sh - 1);
+                let fx = sx_c - x0 as f32;
+                let fy = sy_c - y0 as f32;
+
+                let i00 = ((y0 as usize) * stride + (x0 as usize)) * 4;
+                let i10 = ((y0 as usize) * stride + (x1 as usize)) * 4;
+                let i01 = ((y1 as usize) * stride + (x0 as usize)) * 4;
+                let i11 = ((y1 as usize) * stride + (x1 as usize)) * 4;
+
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                let r = src[i00] as f32 * w00
+                    + src[i10] as f32 * w10
+                    + src[i01] as f32 * w01
+                    + src[i11] as f32 * w11;
+                let g = src[i00 + 1] as f32 * w00
+                    + src[i10 + 1] as f32 * w10
+                    + src[i01 + 1] as f32 * w01
+                    + src[i11 + 1] as f32 * w11;
+                let b = src[i00 + 2] as f32 * w00
+                    + src[i10 + 2] as f32 * w10
+                    + src[i01 + 2] as f32 * w01
+                    + src[i11 + 2] as f32 * w11;
+
+                let inv = 1.0 - cov;
+                bgra[out_i] = (b * cov + bg_b as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                bgra[out_i + 1] = (g * cov + bg_g as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                bgra[out_i + 2] = (r * cov + bg_r as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                bgra[out_i + 3] = 255;
+            }
+        }
+        let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(out_w, out_h, bgra)?;
+        let frame = image::Frame::new(buf);
+        Some((
+            Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame])),
+            out_w,
+            out_h,
+        ))
+    }
+
+    pub fn flipped(&self, flip_h: bool, flip_v: bool) -> Self {
+        if !flip_h && !flip_v {
+            return self.clone();
+        }
+        let img = match ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
+            self.width,
+            self.height,
+            self.rgba.clone(),
+        ) {
+            Some(i) => image::DynamicImage::ImageRgba8(i),
+            None => return self.clone(),
+        };
+        let img = if flip_h { img.fliph() } else { img };
+        let img = if flip_v { img.flipv() } else { img };
+        let rgba = img.to_rgba8();
+        Self {
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
+        }
+    }
+
+    fn transformed_rgba(
+        &self,
+        adjustments: &ImageAdjustments,
+        page_source_index: usize,
+        annotations: &[Annotation],
+        rotation_deg: u16,
+    ) -> Self {
         let mut rgba = self.rgba.clone();
         adjustments.apply_rgba(&mut rgba);
         burn_redactions_rgba(&mut rgba, self.width, self.height, page_source_index, annotations);
@@ -69,9 +230,26 @@ impl RasterPage {
             height: self.height,
             rgba,
         };
+        if adjustments.flip_h || adjustments.flip_v {
+            page = page.flipped(adjustments.flip_h, adjustments.flip_v);
+        }
         if rotation_deg % 360 != 0 {
             page = page.rotated(rotation_deg);
         }
+        page
+    }
+
+    /// Convert RGBA8 into a GPUI `RenderImage` (BGRA8 frame) after applying
+    /// adjustments, burning in redactions, flipping, and rotating.
+    pub fn to_gpui_image(
+        &self,
+        adjustments: &ImageAdjustments,
+        page_source_index: usize,
+        annotations: &[Annotation],
+        rotation_deg: u16,
+    ) -> Option<Arc<gpui::RenderImage>> {
+        let mut page =
+            self.transformed_rgba(adjustments, page_source_index, annotations, rotation_deg);
         // Convert RGBA -> BGRA for GPUI RenderImage
         for px in page.rgba.as_chunks_mut::<4>().0 {
             px.swap(0, 2);
@@ -90,17 +268,8 @@ impl RasterPage {
         annotations: &[Annotation],
         rotation_deg: u16,
     ) -> Result<(), String> {
-        let mut rgba = self.rgba.clone();
-        adjustments.apply_rgba(&mut rgba);
-        burn_redactions_rgba(&mut rgba, self.width, self.height, page_source_index, annotations);
-        let mut page = Self {
-            width: self.width,
-            height: self.height,
-            rgba,
-        };
-        if rotation_deg % 360 != 0 {
-            page = page.rotated(rotation_deg);
-        }
+        let page =
+            self.transformed_rgba(adjustments, page_source_index, annotations, rotation_deg);
         let img = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(page.width, page.height, page.rgba)
             .ok_or_else(|| "invalid raster dimensions".to_string())?;
         let mut cursor = std::io::Cursor::new(Vec::new());
@@ -270,6 +439,59 @@ mod tests {
         .unwrap();
         let bytes = std::fs::read(&out).unwrap();
         assert!(bytes.starts_with(b"\x89PNG"));
+
+        let out_jpg = dir.join("out.jpg");
+        page.export_to_file(
+            &out_jpg,
+            ExportFormat::Jpeg,
+            &ImageAdjustments::default(),
+            0,
+            &[],
+            0,
+        )
+        .unwrap();
+        let jpg_bytes = std::fs::read(&out_jpg).unwrap();
+        assert!(jpg_bytes.starts_with(&[0xFF, 0xD8]));
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raster_page_flips_horizontally_and_vertically() {
+        // 2x2 image: TL=red, TR=green, BL=blue, BR=white
+        let page = RasterPage {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255,
+                0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        };
+        let fh = page.flipped(true, false);
+        assert_eq!(&fh.rgba[0..4], &[0, 255, 0, 255]); // TL is now green
+        assert_eq!(&fh.rgba[4..8], &[255, 0, 0, 255]); // TR is now red
+
+        let fv = page.flipped(false, true);
+        assert_eq!(&fv.rgba[0..4], &[0, 0, 255, 255]); // TL is now blue
+        assert_eq!(&fv.rgba[8..12], &[255, 0, 0, 255]); // BL is now red
+    }
+
+    #[test]
+    fn raster_page_rotated_arbitrary_expands_diagonal_and_handles_cardinal_angles() {
+        let page = RasterPage {
+            width: 40,
+            height: 20,
+            rgba: vec![240u8; 40 * 20 * 4],
+        };
+        let (_, w0, h0) = page.rotated_arbitrary_to_gpui(0.0, 0x141518).unwrap();
+        assert_eq!((w0, h0), (40, 20));
+
+        let (_, w45, h45) = page.rotated_arbitrary_to_gpui(45.0, 0x141518).unwrap();
+        assert!(w45 > 40 && h45 > 20);
+
+        let (_, w90, h90) = page.rotated_arbitrary_to_gpui(90.0, 0x141518).unwrap();
+        assert_eq!((w90, h90), (20, 40));
+
+        assert!(page.rotated_arbitrary_to_gpui(f32::NAN, 0x141518).is_none());
     }
 }
