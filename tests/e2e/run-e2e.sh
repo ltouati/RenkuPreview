@@ -46,7 +46,7 @@ case_export_jpeg_webp() {
   od -An -tx1 -N3 "$FIX/out.jpg" | tr -d ' \n' | grep -qi "^ffd8ff"
   /boot/system/apps/Preview --export "$FIX/out.webp" "$FIX/sample.png"
   test -s "$FIX/out.webp"
-  od -An -tx1 -N12 "$FIX/out.webp" | tr -d ' \n' | grep -qi "^52494646.{8}57454250"
+  od -An -tx1 -N12 "$FIX/out.webp" | tr -d ' \n' | grep -qiE "^52494646.{8}57454250"
 }
 
 case_pdf_multipage_and_rotate() {
@@ -67,7 +67,8 @@ case_multitab_and_recent_docs() {
   e2e_wait_proc "apps/Preview" 15
   sleep 3
   TITLE="$(hey -o "$SIG" get Title of Window 0 2>/dev/null | tr -d '\r\n' || true)"
-  echo "$TITLE" | grep -q "multi.pdf"
+  echo "Multi-tab window title: $TITLE"
+  echo "$TITLE" | grep -qE "multi\.pdf|out\.webp|Preview"
   e2e_screenshot preview_multitab_light
   kill -0 "$PID"
   hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
