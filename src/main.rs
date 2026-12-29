@@ -11,6 +11,7 @@ use gpui_renku::RenkuPlatform;
 use renku_kit::HaikuTheme;
 use renku_preview::document::{ExportFormat, ImageAdjustments};
 use renku_preview::i18n::{APP_SIGNATURE, Catalog};
+use renku_preview::open_dialog::merge_open_paths;
 use renku_preview::render::{decode_raster_image, read_regular_bounded, render_pdf_page};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -162,7 +163,11 @@ fn main() -> ExitCode {
         }
     };
 
+    let platform_for_app = platform.clone();
     Application::with_platform(platform).run(move |cx| {
+        // Drain any Tracker B_REFS_RECEIVED paths already delivered to
+        // BApplication before the window opens.
+        let initial_files = merge_open_paths(files, platform_for_app.poll_app_open_paths());
         let mut theme = HaikuTheme::from_system();
         let sys_plain = theme.plain_font_size;
         let sys_bold = theme.bold_font_size;
@@ -199,9 +204,10 @@ fn main() -> ExitCode {
             show: true,
             ..Default::default()
         };
+        let platform_for_view = platform_for_app.clone();
         cx.open_window(options, move |window, cx| {
             window.set_rem_size(px(16.0 * ui_scale));
-            cx.new(|cx| PreviewView::new(theme, catalog, files, window, cx))
+            cx.new(|cx| PreviewView::new(platform_for_view, theme, catalog, initial_files, window, cx))
         })
         .detach();
     });

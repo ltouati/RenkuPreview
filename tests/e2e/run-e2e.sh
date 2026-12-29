@@ -106,9 +106,64 @@ case_dark_fr_pdf_view() {
   wait "$PID" 2>/dev/null || true
 }
 
+case_tracker_open_pdf_via_refs_received() {
+  e2e_kill_app "apps/Preview" || true
+  e2e_kill_app "filepanel" || true
+  rm -f "$RECENT"
+
+  # Ensure Preview is registered as preferred app for PDF/JPEG and lacks B_ARGV_ONLY.
+  /boot/system/bin/renku-preview-register-mime || true
+  mimeset -f "$FIX/multi.pdf" "$FIX/out.jpg" >/dev/null 2>&1 || true
+
+  # Launch PDF exactly as Haiku Tracker double-click does (B_REFS_RECEIVED, no CLI argv).
+  open "$FIX/multi.pdf"
+  e2e_wait_proc "apps/Preview" 15
+
+  # Wait for Preview to open multi.pdf via RefsReceived and record it in recent_documents.txt.
+  OPENED_PDF=0
+  for _ in $(seq 1 25); do
+    if [ -f "$RECENT" ] && grep -q "multi.pdf" "$RECENT"; then
+      OPENED_PDF=1
+      break
+    fi
+    sleep 0.5
+  done
+  test "$OPENED_PDF" -eq 1
+
+  # Give the 350ms startup grace window extra time to verify filepanel is NEVER spawned.
+  sleep 1.5
+  if ps | grep -v grep | grep -q "filepanel"; then
+    echo "FAIL: native file open dialog (filepanel) unexpectedly opened on Tracker PDF launch!" >&2
+    return 1
+  fi
+  e2e_screenshot preview_tracker_open_pdf
+
+  # Double-clicking a second document in Tracker must open a new tab in the same Preview instance.
+  open "$FIX/out.jpg"
+  OPENED_SECOND=0
+  for _ in $(seq 1 25); do
+    if [ -f "$RECENT" ] && grep -q "out.jpg" "$RECENT"; then
+      OPENED_SECOND=1
+      break
+    fi
+    sleep 0.5
+  done
+  test "$OPENED_SECOND" -eq 1
+  PROC_COUNT="$(ps | grep -v grep | grep -c "apps/Preview" || true)"
+  echo "Preview process count after second Tracker open: $PROC_COUNT"
+  test "$PROC_COUNT" -eq 1
+  if ps | grep -v grep | grep -q "filepanel"; then
+    echo "FAIL: filepanel unexpectedly opened on second Tracker launch!" >&2
+    return 1
+  fi
+
+  e2e_kill_app "apps/Preview"
+}
+
 e2e_run "CLI --help and multi-format fixture setup" case_cli_and_fixtures
 e2e_run "Export PNG to JPEG and WebP with magic verification" case_export_jpeg_webp
 e2e_run "Multi-page PDF rendering (--page 1/2) and --rotate 90 dimension swap" case_pdf_multipage_and_rotate
 e2e_run "Multi-tab launch (PDF+JPEG+WebP), window title, and recent_documents.txt" case_multitab_and_recent_docs
+e2e_run "Tracker double-click PDF & 2nd doc via B_REFS_RECEIVED (no file open dialog)" case_tracker_open_pdf_via_refs_received
 e2e_run "Corrupt/truncated PDF graceful resilience" case_corrupt_pdf_resilience
 e2e_run "Dark mode + French locale multi-page PDF GUI" case_dark_fr_pdf_view

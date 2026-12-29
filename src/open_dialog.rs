@@ -155,6 +155,46 @@ pub fn show_native_save_dialog(
     Ok(parse_filepanel_output(&buf).into_iter().next())
 }
 
+/// Merge CLI file paths with document paths delivered asynchronously via Haiku
+/// `BApplication::RefsReceived` (Tracker double-click / `/bin/open`) or
+/// drag-and-drop, preserving order while skipping empty/NUL strings and
+/// deduplicating identical paths.
+pub fn merge_open_paths(cli_files: Vec<PathBuf>, ref_paths: Vec<String>) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(cli_files.len() + ref_paths.len());
+    for path in cli_files {
+        if !path.as_os_str().is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    for raw in ref_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Returns `true` only when Preview should automatically present the native
+/// Open File dialog after the startup grace period: no document tab is open,
+/// no dialog is already open, and no Tracker `B_REFS_RECEIVED` / dropped file
+/// path is waiting to be opened.
+pub fn should_auto_open_file_dialog(
+    open_tab_count: usize,
+    dialog_already_open: bool,
+    pending_ref_paths: &[String],
+) -> bool {
+    open_tab_count == 0
+        && !dialog_already_open
+        && !pending_ref_paths
+            .iter()
+            .any(|p| !p.trim().is_empty() && !p.contains('\0'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,5 +232,61 @@ mod tests {
         assert!(is_supported_extension(Path::new("/tmp/a.webp")));
         assert!(!is_supported_extension(Path::new("/tmp/a.txt")));
         assert!(!is_supported_extension(Path::new("/tmp/noext")));
+    }
+
+    #[test]
+    fn merges_cli_and_tracker_refs_without_duplicates_or_invalid_entries() {
+        let merged = merge_open_paths(
+            vec![PathBuf::from("/boot/home/a.pdf")],
+            vec![
+                "".to_string(),
+                "/boot/home/a.pdf".to_string(),
+                "/boot/home/b.pdf".to_string(),
+                "/bad\0path.pdf".to_string(),
+                "/boot/home/b.pdf".to_string(),
+            ],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                PathBuf::from("/boot/home/a.pdf"),
+                PathBuf::from("/boot/home/b.pdf"),
+            ]
+        );
+    }
+
+    #[test]
+    fn suppresses_startup_open_dialog_when_tracker_ref_or_tab_is_present() {
+        // Launched from Deskbar with no files and no refs -> show open dialog.
+        assert!(should_auto_open_file_dialog(0, false, &[]));
+        // Dialog already open -> never spawn a second dialog.
+        assert!(!should_auto_open_file_dialog(0, true, &[]));
+        // Document already loaded (via CLI or earlier B_REFS_RECEIVED) -> never show dialog.
+        assert!(!should_auto_open_file_dialog(1, false, &[]));
+        // Tracker B_REFS_RECEIVED arrived during startup grace delay -> suppress dialog!
+        assert!(!should_auto_open_file_dialog(
+            0,
+            false,
+            &["/boot/home/Desktop/manual.pdf".to_string()],
+        ));
+        // Empty/NUL junk refs do not suppress dialog.
+        assert!(should_auto_open_file_dialog(
+            0,
+            false,
+            &["".to_string(), "bad\0path".to_string()],
+        ));
+    }
+
+    #[test]
+    fn rdef_does_not_set_b_argv_only_so_tracker_refs_received_is_delivered() {
+        let rdef = include_str!("../packaging/RenkuPreview.rdef");
+        assert!(
+            !rdef.contains("B_ARGV_ONLY"),
+            "RenkuPreview.rdef must NOT set B_ARGV_ONLY: Haiku BRoster drops Tracker's B_REFS_RECEIVED when B_ARGV_ONLY is set!"
+        );
+        assert!(
+            rdef.contains("B_SINGLE_LAUNCH"),
+            "RenkuPreview.rdef should use B_SINGLE_LAUNCH so double-clicking a second PDF opens a tab in the running Preview"
+        );
     }
 }

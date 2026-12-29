@@ -4,10 +4,11 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    Bounds, Context, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ObjectFit, ParentElement, Pixels, Render, RenderImage, SharedString,
+    AnyWindowHandle, Bounds, Context, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ObjectFit, ParentElement, Pixels, Render, RenderImage, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, px, rgb, rgba,
 };
+use gpui_renku::RenkuPlatform;
 use renku_kit::HaikuTheme;
 use renku_kit::animation::{Animated, Edge, Motion, RenkuAnimateExt, Transition, ms};
 use renku_kit::{
@@ -21,7 +22,10 @@ use renku_preview::i18n::Catalog;
 use renku_preview::markup::{
     Annotation, AnnotationKind, source_to_view_rect, view_to_source_rect,
 };
-use renku_preview::open_dialog::{show_native_open_dialog, show_native_save_dialog};
+use renku_preview::open_dialog::{
+    merge_open_paths, should_auto_open_file_dialog, show_native_open_dialog,
+    show_native_save_dialog,
+};
 use renku_preview::recent::RecentDocuments;
 use renku_preview::render::{
     MAX_FILE_BYTES, MAX_RASTER_DIM, RasterPage, decode_raster_image, parse_pdf, pdf_page_count,
@@ -103,6 +107,8 @@ struct TabRuntime {
 }
 
 pub struct PreviewView {
+    platform: Rc<RenkuPlatform>,
+    window_handle: AnyWindowHandle,
     focus_handle: FocusHandle,
     theme: HaikuTheme,
     catalog: Catalog,
@@ -149,6 +155,7 @@ impl Focusable for PreviewView {
 
 impl PreviewView {
     pub fn new(
+        platform: Rc<RenkuPlatform>,
         theme: HaikuTheme,
         catalog: Catalog,
         files: Vec<PathBuf>,
@@ -157,11 +164,13 @@ impl PreviewView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let window_handle = window.window_handle();
+        let initial_files = merge_open_paths(files, platform.poll_app_open_paths());
         let mut tabs = Vec::new();
         let mut next_tab_id = 1u64;
         let mut recent_docs = RecentDocuments::load_default();
         let mut recorded_any = false;
-        for path in files.into_iter().take(MAX_OPEN_TABS) {
+        for path in initial_files.into_iter().take(MAX_OPEN_TABS) {
             if let Some(rt) = Self::open_file_tab(next_tab_id, path.clone()) {
                 recent_docs.record(path);
                 recorded_any = true;
@@ -175,6 +184,8 @@ impl PreviewView {
         let initial_sidebar = tabs.first().is_some_and(|rt| rt.tab.page_count() > 1);
 
         let mut view = Self {
+            platform,
+            window_handle,
             focus_handle,
             theme,
             catalog,
@@ -206,14 +217,70 @@ impl PreviewView {
             print_cancel: Arc::new(AtomicBool::new(false)),
             toast: None,
         };
+        view.start_incoming_file_watcher(cx);
         if view.tabs.is_empty() {
-            // Wait briefly for the main window to activate before presenting
-            // the native Open File dialog so the panel appears cleanly in front.
-            view.open_file_dialog_delayed(Duration::from_millis(300), cx);
+            // Wait briefly for the main window to activate AND for any Tracker
+            // B_REFS_RECEIVED launch message to arrive before auto-opening the
+            // native Open File dialog.
+            view.open_file_dialog_delayed(Duration::from_millis(350), true, cx);
         } else {
             view.ensure_active_rendered();
         }
         view
+    }
+
+    fn poll_incoming_paths(&self) -> Vec<String> {
+        let mut paths = self.platform.poll_app_open_paths();
+        paths.extend(self.platform.poll_dropped_paths(self.window_handle));
+        paths
+    }
+
+    fn open_incoming_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) -> usize {
+        let merged = merge_open_paths(Vec::new(), paths);
+        if merged.is_empty() {
+            return 0;
+        }
+        let mut opened = 0usize;
+        let mut failed = 0usize;
+        for path in merged {
+            if self.open_or_focus_path(path) {
+                opened += 1;
+            } else {
+                failed += 1;
+            }
+        }
+        if opened > 0 {
+            self.recent_docs.save_default();
+            self.sync_sidebar_for_active_tab();
+            self.ensure_active_rendered();
+        }
+        if failed > 0 {
+            self.set_toast(format!(
+                "Could not open {failed} file(s) — select a valid PDF or image"
+            ));
+        }
+        cx.notify();
+        opened
+    }
+
+    fn start_incoming_file_watcher(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
+                let alive = this.update(cx, |view, cx| {
+                    let paths = view.poll_incoming_paths();
+                    if !paths.is_empty() {
+                        view.open_incoming_paths(paths, cx);
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     fn tr(&self, key: &str) -> String {
@@ -230,17 +297,46 @@ impl PreviewView {
     }
 
     fn open_file_dialog(&mut self, cx: &mut Context<Self>) {
-        self.open_file_dialog_delayed(Duration::ZERO, cx);
+        self.open_file_dialog_delayed(Duration::ZERO, false, cx);
     }
 
-    fn open_file_dialog_delayed(&mut self, delay: Duration, cx: &mut Context<Self>) {
+    fn open_file_dialog_delayed(
+        &mut self,
+        delay: Duration,
+        only_if_empty: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.dialog_open {
             return;
         }
-        self.dialog_open = true;
+        if delay.is_zero() {
+            self.dialog_open = true;
+        }
         cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
+                let proceed = this
+                    .update(cx, |view, cx| {
+                        let pending = view.poll_incoming_paths();
+                        let should_open = should_auto_open_file_dialog(
+                            if only_if_empty { view.tabs.len() } else { 0 },
+                            view.dialog_open,
+                            &pending,
+                        );
+                        if !pending.is_empty() {
+                            view.open_incoming_paths(pending, cx);
+                        }
+                        if should_open && (!only_if_empty || view.tabs.is_empty()) {
+                            view.dialog_open = true;
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !proceed {
+                    return;
+                }
             }
             let result = cx
                 .background_executor()
