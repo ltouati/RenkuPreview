@@ -2,65 +2,106 @@
 # Copyright 2026, RenkuOS Contributors.
 # SPDX-License-Identifier: MIT
 #
-# Live QEMU E2E suite for RenkuPreview:
-#   1. Verifies Preview installation & --help.
-#   2. Generates valid PNG and PDF fixture documents and runs mimeset.
-#   3. Opens PNG in Light Mode and PDF in Dark FR Mode, verifying software
-#      rendering and zero crashes, capturing live screenshots of both.
+# Deep QEMU E2E test suite for RenkuPreview with per-case ✓/✗ reporting.
 
 set -euo pipefail
 
-echo "=== [RenkuPreview E2E] Starting ==="
-test -x /boot/system/apps/Preview
-/boot/system/apps/Preview --help >/dev/null
-
 FIX="/tmp/preview_e2e"
-rm -rf "$FIX"
-mkdir -p "$FIX"
+RECENT="/boot/home/config/settings/RenkuPreview/recent_documents.txt"
+SIG="application/x-vnd.RenkuOS-Preview"
+rm -rf "$FIX" && mkdir -p "$FIX"
 
-# Create minimal valid PNG (16x16 blue square) and minimal valid 1-page PDF
-if command -v python3 >/dev/null 2>&1; then
-  python3 - "$FIX" << 'PY'
-import pathlib, struct, sys, zlib
-d = pathlib.Path(sys.argv[1])
-def chunk(t, data):
-    return struct.pack(">I", len(data)) + t + data + struct.pack(">I", zlib.crc32(t + data) & 0xffffffff)
-ihdr = struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)
-raw = b"".join(b"\x00" + b"\x25\x63\xeb" * 64 for _ in range(64))
-(d / "sample.png").write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
-
-pdf = (
-    b"%PDF-1.4\n"
-    b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
-    b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
-    b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R >> endobj\n"
-    b"4 0 obj << /Length 28 >> stream\n0.1 0.4 0.9 rg 20 20 260 160 re f\nendstream endobj\n"
-    b"xref\n0 5\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n"
-    b"0000000115 00000 n \n0000000198 00000 n \n"
-    b"trailer << /Size 5 /Root 1 0 R >>\nstartxref\n278\n%%EOF\n"
-)
-(d / "sample.pdf").write_bytes(pdf)
-PY
-else
+case_cli_and_fixtures() {
+  test -x /boot/system/apps/Preview
+  /boot/system/apps/Preview --help
   screenshot -s "$FIX/sample.png" >/dev/null 2>&1 || true
-  printf '%%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] >> endobj\ntrailer << /Root 1 0 R >>\n%%%%EOF\n' > "$FIX/sample.pdf"
-fi
-mimeset -f "$FIX/sample.png" "$FIX/sample.pdf" >/dev/null 2>&1 || true
+  test -s "$FIX/sample.png"
+  cat > "$FIX/multi.pdf" <<'EOF'
+%PDF-1.4
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj
+2 0 obj << /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >> endobj
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 240 160] >> endobj
+4 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 180 260] >> endobj
+5 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >> endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000127 00000 n 
+0000000197 00000 n 
+0000000267 00000 n 
+trailer << /Size 6 /Root 1 0 R >>
+startxref
+337
+%%EOF
+EOF
+  printf '%%PDF-1.4\ntruncated-corrupt-body' > "$FIX/corrupt.pdf"
+  mimeset -f "$FIX"/* >/dev/null 2>&1 || true
+}
 
-# 1. Open PNG image in Light Mode
-/boot/system/apps/Preview --light "$FIX/sample.png" </dev/null >/tmp/preview_png.log 2>&1 &
-sleep 3
-e2e_wait_proc "/boot/system/apps/Preview" 10
-e2e_screenshot preview_png
-e2e_kill_app "/boot/system/apps/Preview"
-sleep 1
+case_export_jpeg_webp() {
+  /boot/system/apps/Preview --export "$FIX/out.jpg" "$FIX/sample.png"
+  test -s "$FIX/out.jpg"
+  od -An -tx1 -N3 "$FIX/out.jpg" | tr -d ' \n' | grep -qi "^ffd8ff"
+  /boot/system/apps/Preview --export "$FIX/out.webp" "$FIX/sample.png"
+  test -s "$FIX/out.webp"
+  od -An -tx1 -N12 "$FIX/out.webp" | tr -d ' \n' | grep -qi "^52494646.{8}57454250"
+}
 
-# 2. Open PDF document in Dark French Mode
-/boot/system/apps/Preview --dark --locale fr "$FIX/sample.pdf" </dev/null >/tmp/preview_pdf.log 2>&1 &
-sleep 3
-e2e_wait_proc "/boot/system/apps/Preview" 10
-e2e_screenshot preview_pdf_fr
-e2e_kill_app "/boot/system/apps/Preview"
+case_pdf_multipage_and_rotate() {
+  /boot/system/apps/Preview --export "$FIX/pdf_p1.png" --page 1 "$FIX/multi.pdf"
+  /boot/system/apps/Preview --export "$FIX/pdf_p1_rot90.png" --page 1 --rotate 90 "$FIX/multi.pdf"
+  /boot/system/apps/Preview --export "$FIX/pdf_p2.png" --page 2 "$FIX/multi.pdf"
+  test -s "$FIX/pdf_p1.png" && test -s "$FIX/pdf_p1_rot90.png" && test -s "$FIX/pdf_p2.png"
+  DIM_0="$(od -An -tx1 -j16 -N8 "$FIX/pdf_p1.png" | tr -d ' \n')"
+  DIM_90="$(od -An -tx1 -j16 -N8 "$FIX/pdf_p1_rot90.png" | tr -d ' \n')"
+  test "$DIM_0" != "$DIM_90"
+}
 
-rm -rf "$FIX"
-echo "=== [RenkuPreview E2E] PASS ==="
+case_multitab_and_recent_docs() {
+  rm -f "$RECENT"
+  /boot/system/apps/Preview --light "$FIX/multi.pdf" "$FIX/out.jpg" "$FIX/out.webp" \
+    < /dev/null > /tmp/preview_multitab.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Preview" 15
+  sleep 3
+  TITLE="$(hey -o "$SIG" get Title of Window 0 2>/dev/null | tr -d '\r\n' || true)"
+  echo "$TITLE" | grep -q "multi.pdf"
+  e2e_screenshot preview_multitab_light
+  kill -0 "$PID"
+  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
+  wait "$PID" 2>/dev/null || true
+  test -f "$RECENT"
+  grep -q "multi.pdf" "$RECENT"
+  grep -q "out.jpg" "$RECENT"
+  grep -q "out.webp" "$RECENT"
+}
+
+case_corrupt_pdf_resilience() {
+  /boot/system/apps/Preview --light "$FIX/corrupt.pdf" < /dev/null > /tmp/preview_corrupt.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Preview" 15
+  sleep 2
+  kill -0 "$PID"
+  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
+  wait "$PID" 2>/dev/null || true
+}
+
+case_dark_fr_pdf_view() {
+  /boot/system/apps/Preview --dark --locale fr "$FIX/multi.pdf" < /dev/null > /tmp/preview_pdf_fr.log 2>&1 &
+  PID=$!
+  e2e_wait_proc "apps/Preview" 15
+  sleep 3
+  e2e_screenshot preview_pdf_dark_fr
+  kill -0 "$PID"
+  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
+  wait "$PID" 2>/dev/null || true
+}
+
+e2e_run "CLI --help and multi-format fixture setup" case_cli_and_fixtures
+e2e_run "Export PNG to JPEG and WebP with magic verification" case_export_jpeg_webp
+e2e_run "Multi-page PDF rendering (--page 1/2) and --rotate 90 dimension swap" case_pdf_multipage_and_rotate
+e2e_run "Multi-tab launch (PDF+JPEG+WebP), window title, and recent_documents.txt" case_multitab_and_recent_docs
+e2e_run "Corrupt/truncated PDF graceful resilience" case_corrupt_pdf_resilience
+e2e_run "Dark mode + French locale multi-page PDF GUI" case_dark_fr_pdf_view
