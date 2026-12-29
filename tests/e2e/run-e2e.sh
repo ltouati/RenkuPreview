@@ -60,13 +60,14 @@ case_pdf_multipage_and_rotate() {
 }
 
 case_multitab_and_recent_docs() {
+  e2e_kill_app "apps/Preview" || true
   rm -f "$RECENT"
   /boot/system/apps/Preview --light "$FIX/multi.pdf" "$FIX/out.jpg" "$FIX/out.webp" \
     < /dev/null > /tmp/preview_multitab.log 2>&1 &
   PID=$!
   e2e_wait_proc "apps/Preview" 15
-  # Wait for PreviewView::new to load all 3 tabs and persist recent_documents.txt
-  # (Preview uses B_ARGV_ONLY for Tracker argv launches, so hey scripting is disabled by Haiku).
+  # Wait for PreviewView::new to load all 3 tabs and persist recent_documents.txt.
+  # Preview uses B_SINGLE_LAUNCH (no B_ARGV_ONLY), so hey scripting and B_REFS_RECEIVED work.
   for _ in $(seq 1 20); do
     if [ -f "$RECENT" ] && grep -q "multi.pdf" "$RECENT" && grep -q "out.jpg" "$RECENT" && grep -q "out.webp" "$RECENT"; then
       break
@@ -74,9 +75,17 @@ case_multitab_and_recent_docs() {
     sleep 1
   done
   sleep 1
+  TITLE="$(hey -o "$SIG" get Title of Window 0 2>/dev/null || true)"
+  echo "Multi-tab active window title: $TITLE"
+  echo "$TITLE" | grep -q "multi.pdf"
   e2e_screenshot preview_multitab_light
   kill -0 "$PID"
-  e2e_kill_app "apps/Preview"
+  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
+  for _ in $(seq 1 10); do
+    kill -0 "$PID" 2>/dev/null || break
+    sleep 0.5
+  done
+  e2e_kill_app "apps/Preview" || true
   wait "$PID" 2>/dev/null || true
   test -f "$RECENT"
   cat "$RECENT"
@@ -86,23 +95,49 @@ case_multitab_and_recent_docs() {
 }
 
 case_corrupt_pdf_resilience() {
+  e2e_kill_app "apps/Preview" || true
+  e2e_kill_app "filepanel" || true
   /boot/system/apps/Preview --light "$FIX/corrupt.pdf" < /dev/null > /tmp/preview_corrupt.log 2>&1 &
   PID=$!
   e2e_wait_proc "apps/Preview" 15
+  # Wait well past the 350ms startup grace window to ensure filepanel is NOT spawned.
   sleep 2
   kill -0 "$PID"
-  e2e_kill_app "apps/Preview"
+  if ps | grep -v grep | grep -q "filepanel"; then
+    echo "FAIL: native file open dialog (filepanel) unexpectedly opened on corrupt CLI file!" >&2
+    e2e_kill_app "filepanel" || true
+    e2e_kill_app "apps/Preview" || true
+    return 1
+  fi
+  TITLE="$(hey -o "$SIG" get Title of Window 0 2>/dev/null || true)"
+  echo "Corrupt PDF window title: $TITLE"
+  echo "$TITLE" | grep -q "Preview"
+  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
+  for _ in $(seq 1 10); do
+    kill -0 "$PID" 2>/dev/null || break
+    sleep 0.5
+  done
+  e2e_kill_app "apps/Preview" || true
   wait "$PID" 2>/dev/null || true
 }
 
 case_dark_fr_pdf_view() {
+  e2e_kill_app "apps/Preview" || true
   /boot/system/apps/Preview --dark --locale fr "$FIX/multi.pdf" < /dev/null > /tmp/preview_pdf_fr.log 2>&1 &
   PID=$!
   e2e_wait_proc "apps/Preview" 15
   sleep 3
+  TITLE="$(hey -o "$SIG" get Title of Window 0 2>/dev/null || true)"
+  echo "Dark FR PDF window title: $TITLE"
+  echo "$TITLE" | grep -q "multi.pdf"
   e2e_screenshot preview_pdf_dark_fr
   kill -0 "$PID"
-  e2e_kill_app "apps/Preview"
+  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
+  for _ in $(seq 1 10); do
+    kill -0 "$PID" 2>/dev/null || break
+    sleep 0.5
+  done
+  e2e_kill_app "apps/Preview" || true
   wait "$PID" 2>/dev/null || true
 }
 
@@ -136,6 +171,9 @@ case_tracker_open_pdf_via_refs_received() {
     echo "FAIL: native file open dialog (filepanel) unexpectedly opened on Tracker PDF launch!" >&2
     return 1
   fi
+  TITLE_FIRST="$(hey -o "$SIG" get Title of Window 0 2>/dev/null || true)"
+  echo "Tracker 1st doc window title: $TITLE_FIRST"
+  echo "$TITLE_FIRST" | grep -q "multi.pdf"
   e2e_screenshot preview_tracker_open_pdf
 
   # Double-clicking a second document in Tracker must open a new tab in the same Preview instance.
@@ -149,6 +187,10 @@ case_tracker_open_pdf_via_refs_received() {
     sleep 0.5
   done
   test "$OPENED_SECOND" -eq 1
+  sleep 0.5
+  TITLE_SECOND="$(hey -o "$SIG" get Title of Window 0 2>/dev/null || true)"
+  echo "Tracker 2nd doc window title: $TITLE_SECOND"
+  echo "$TITLE_SECOND" | grep -q "out.jpg"
   PROC_COUNT="$(ps | grep -v grep | grep -c "apps/Preview" || true)"
   echo "Preview process count after second Tracker open: $PROC_COUNT"
   test "$PROC_COUNT" -eq 1
@@ -157,7 +199,9 @@ case_tracker_open_pdf_via_refs_received() {
     return 1
   fi
 
-  e2e_kill_app "apps/Preview"
+  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
+  sleep 1
+  e2e_kill_app "apps/Preview" || true
 }
 
 e2e_run "CLI --help and multi-format fixture setup" case_cli_and_fixtures

@@ -133,6 +133,7 @@ pub enum UndoAction {
     RotatePage { slot_idx: usize, prev_deg: u16, new_deg: u16 },
     DeletePage { slot_idx: usize, slot: PageSlot },
     SwapPages { a: usize, b: usize },
+    SetAdjustments { prev: ImageAdjustments, next: ImageAdjustments },
 }
 
 #[derive(Debug, Clone)]
@@ -237,6 +238,42 @@ impl DocumentTab {
         id
     }
 
+    pub fn set_adjustments(&mut self, next: ImageAdjustments) -> bool {
+        if self.adjustments == next {
+            return false;
+        }
+        let prev = self.adjustments;
+        self.adjustments = next;
+        self.push_undo(UndoAction::SetAdjustments { prev, next });
+        true
+    }
+
+    pub fn toggle_flip_horizontal(&mut self) {
+        let mut next = self.adjustments;
+        next.flip_h = !next.flip_h;
+        self.set_adjustments(next);
+    }
+
+    pub fn toggle_flip_vertical(&mut self) {
+        let mut next = self.adjustments;
+        next.flip_v = !next.flip_v;
+        self.set_adjustments(next);
+    }
+
+    pub fn adjust_color(&mut self, mutate: impl FnOnce(&mut ImageAdjustments)) -> bool {
+        let mut next = self.adjustments;
+        mutate(&mut next);
+        self.set_adjustments(next)
+    }
+
+    pub fn reset_color_adjustments(&mut self) -> bool {
+        self.adjust_color(|a| {
+            a.exposure = 0.0;
+            a.contrast = 0.0;
+            a.saturation = 0.0;
+        })
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
@@ -269,6 +306,9 @@ impl DocumentTab {
                     self.current_page = *a;
                 }
             }
+            UndoAction::SetAdjustments { prev, .. } => {
+                self.adjustments = *prev;
+            }
         }
         self.redo_stack.push(action);
         true
@@ -300,6 +340,9 @@ impl DocumentTab {
                     self.pages.swap(*a, *b);
                     self.current_page = *b;
                 }
+            }
+            UndoAction::SetAdjustments { next, .. } => {
+                self.adjustments = *next;
             }
         }
         if self.undo_stack.len() >= MAX_UNDO_DEPTH {
@@ -425,5 +468,56 @@ mod tests {
         adj.apply_rgba(&mut px);
         assert!(px[0] > 100);
         assert_eq!(px[3], 255);
+    }
+
+    #[test]
+    fn flip_and_color_adjustments_roundtrip_via_undo_and_redo() {
+        let mut tab = sample_tab();
+        assert!(!tab.can_undo());
+
+        tab.toggle_flip_horizontal();
+        assert!(tab.adjustments.flip_h);
+        assert!(tab.can_undo());
+
+        tab.toggle_flip_vertical();
+        assert!(tab.adjustments.flip_v);
+
+        assert!(tab.adjust_color(|a| a.exposure = (a.exposure + 0.2).clamp(-1.0, 1.0)));
+        assert!((tab.adjustments.exposure - 0.2).abs() < 1e-5);
+
+        assert!(tab.reset_color_adjustments());
+        assert!((tab.adjustments.exposure).abs() < 1e-5);
+        // Resetting already-zero color values is a no-op and does not pollute undo stack
+        assert!(!tab.reset_color_adjustments());
+
+        // Undo Reset -> restores exposure 0.2 (while keeping flips)
+        assert!(tab.undo());
+        assert!((tab.adjustments.exposure - 0.2).abs() < 1e-5);
+        assert!(tab.adjustments.flip_h && tab.adjustments.flip_v);
+
+        // Undo exposure -> restores 0.0
+        assert!(tab.undo());
+        assert!((tab.adjustments.exposure).abs() < 1e-5);
+
+        // Undo flip_v -> false
+        assert!(tab.undo());
+        assert!(!tab.adjustments.flip_v);
+        assert!(tab.adjustments.flip_h);
+
+        // Undo flip_h -> false
+        assert!(tab.undo());
+        assert!(!tab.adjustments.flip_h);
+        assert!(!tab.can_undo());
+
+        // Redo all four steps
+        assert!(tab.redo());
+        assert!(tab.adjustments.flip_h);
+        assert!(tab.redo());
+        assert!(tab.adjustments.flip_v);
+        assert!(tab.redo());
+        assert!((tab.adjustments.exposure - 0.2).abs() < 1e-5);
+        assert!(tab.redo());
+        assert!((tab.adjustments.exposure).abs() < 1e-5);
+        assert!(!tab.can_redo());
     }
 }

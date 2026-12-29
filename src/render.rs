@@ -3,14 +3,22 @@
 
 #![forbid(unsafe_code)]
 
-use crate::document::{ExportFormat, ImageAdjustments};
+use crate::document::{ExportFormat, ImageAdjustments, OutlineItem};
 use crate::markup::{Annotation, burn_redactions_rgba, burn_visible_annotations_rgba};
 use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
+use hayro::hayro_syntax::content::ops::{
+    NextLineAndShowText, ShowText, ShowTextWithParameters, ShowTexts, TypedInstruction,
+};
+use hayro::hayro_syntax::object::{
+    self as pdf_obj, Array, Dict, MaybeRef, Name, Object, ObjectIdentifier,
+};
+use hayro::hayro_syntax::page::Page;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use image::{ImageBuffer, Rgba};
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -477,6 +485,238 @@ pub fn pdf_page_count(pdf_bytes: Arc<Vec<u8>>) -> Option<usize> {
     .flatten()
 }
 
+/// Extracted metadata from a parsed PDF document: bounded page count, per-page
+/// extracted text (for Find), and genuine PDF `/Outlines` bookmarks (never fabricated).
+#[derive(Debug, Clone)]
+pub struct PdfInspection {
+    pub page_count: usize,
+    pub page_texts: Vec<String>,
+    pub outline: Vec<OutlineItem>,
+}
+
+const MAX_OUTLINE_ITEMS: usize = 500;
+const MAX_OUTLINE_DEPTH: u8 = 8;
+const MAX_TEXT_OPS_PER_PAGE: usize = 50_000;
+const MAX_TEXT_BYTES_PER_PAGE: usize = 16_384;
+
+fn decode_pdf_string_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFE, 0xFF]) && bytes.len() >= 2 {
+        let units = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c));
+        let mut out = String::new();
+        for ch in char::decode_utf16(units).flatten() {
+            if !ch.is_control() || ch == ' ' {
+                out.push(ch);
+            }
+        }
+        return out;
+    }
+    if let Ok(utf8) = std::str::from_utf8(bytes) {
+        return utf8
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ' || *c == '\t')
+            .collect();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if (0x20..=0x7E).contains(&b) || b >= 0xA0 {
+            out.push(char::from(b));
+        } else if b == b'\t' || b == b'\n' || b == b'\r' {
+            out.push(' ');
+        }
+    }
+    out
+}
+
+fn push_pdf_text_fragment(out: &mut String, bytes: &[u8]) {
+    if out.len() >= MAX_TEXT_BYTES_PER_PAGE {
+        return;
+    }
+    let decoded = decode_pdf_string_bytes(bytes);
+    if decoded.is_empty() {
+        return;
+    }
+    for ch in decoded.chars() {
+        if out.len() + ch.len_utf8() > MAX_TEXT_BYTES_PER_PAGE {
+            break;
+        }
+        out.push(ch);
+    }
+}
+
+fn push_space_if_needed(out: &mut String) {
+    if !out.is_empty() && !out.ends_with(' ') && out.len() < MAX_TEXT_BYTES_PER_PAGE {
+        out.push(' ');
+    }
+}
+
+fn extract_page_text(page: &Page<'_>) -> String {
+    let mut out = String::new();
+    let mut ops = page.typed_operations();
+    for _ in 0..MAX_TEXT_OPS_PER_PAGE {
+        if out.len() >= MAX_TEXT_BYTES_PER_PAGE {
+            break;
+        }
+        let Some(op) = ops.next() else {
+            break;
+        };
+        match op {
+            TypedInstruction::ShowText(ShowText(s)) => {
+                push_pdf_text_fragment(&mut out, s.as_bytes());
+            }
+            TypedInstruction::NextLineAndShowText(NextLineAndShowText(s)) => {
+                push_space_if_needed(&mut out);
+                push_pdf_text_fragment(&mut out, s.as_bytes());
+            }
+            TypedInstruction::ShowTextWithParameters(ShowTextWithParameters(_, _, s)) => {
+                push_space_if_needed(&mut out);
+                push_pdf_text_fragment(&mut out, s.as_bytes());
+            }
+            TypedInstruction::ShowTexts(ShowTexts(arr)) => {
+                for item in arr.iter::<Object<'_>>() {
+                    if out.len() >= MAX_TEXT_BYTES_PER_PAGE {
+                        break;
+                    }
+                    match item {
+                        Object::String(s) => push_pdf_text_fragment(&mut out, s.as_bytes()),
+                        Object::Number(n) if n.as_f32() < -180.0 => push_space_if_needed(&mut out),
+                        _ => {}
+                    }
+                }
+            }
+            TypedInstruction::NextLine(_)
+            | TypedInstruction::NextLineAndSetLeading(_)
+            | TypedInstruction::NextLineUsingLeading(_)
+            | TypedInstruction::EndText(_) => {
+                push_space_if_needed(&mut out);
+            }
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn resolve_dest_page_index(
+    arr: &Array<'_>,
+    page_ids: &HashMap<ObjectIdentifier, usize>,
+    page_count: usize,
+) -> Option<usize> {
+    let first = arr.raw_iter().next()?;
+    match first {
+        MaybeRef::Ref(obj_ref) => page_ids.get(&obj_ref.into()).copied(),
+        MaybeRef::NotRef(Object::Number(n)) => {
+            let f = n.as_f32();
+            if f.is_finite() && f >= 0.0 && f.fract() == 0.0 {
+                let idx = f as usize;
+                if idx < page_count { Some(idx) } else { None }
+            } else {
+                None
+            }
+        }
+        MaybeRef::NotRef(_) => None,
+    }
+}
+
+fn extract_outline_dest_page(
+    dict: &Dict<'_>,
+    page_ids: &HashMap<ObjectIdentifier, usize>,
+    page_count: usize,
+) -> Option<usize> {
+    if let Some(dest_arr) = dict.get::<Array<'_>>(b"Dest") {
+        return resolve_dest_page_index(&dest_arr, page_ids, page_count);
+    }
+    if let Some(action) = dict.get::<Dict<'_>>(b"A") {
+        let is_goto = action
+            .get::<Name<'_>>(b"S")
+            .is_some_and(|n| n.as_ref() == b"GoTo");
+        if is_goto && let Some(dest_arr) = action.get::<Array<'_>>(b"D") {
+            return resolve_dest_page_index(&dest_arr, page_ids, page_count);
+        }
+    }
+    None
+}
+
+fn extract_pdf_outline(pdf: &Pdf, max_pages: usize) -> Vec<OutlineItem> {
+    let pages = pdf.pages();
+    let page_count = pages.len().min(max_pages);
+    let mut page_ids = HashMap::with_capacity(page_count);
+    for (idx, page) in pages.iter().take(page_count).enumerate() {
+        if let Some(id) = page.raw().obj_id() {
+            page_ids.insert(id, idx);
+        }
+    }
+    let Some(catalog) = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()) else {
+        return Vec::new();
+    };
+    let Some(outlines_root) = catalog.get::<Dict<'_>>(b"Outlines") else {
+        return Vec::new();
+    };
+    let Some(first_ref) = outlines_root.get_ref(b"First") else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    let mut stack: Vec<(ObjectIdentifier, u8)> = vec![(first_ref.into(), 0)];
+
+    while let Some((obj_id, depth)) = stack.pop() {
+        if out.len() >= MAX_OUTLINE_ITEMS || !visited.insert(obj_id) {
+            continue;
+        }
+        let Some(dict) = pdf.xref().get::<Dict<'_>>(obj_id) else {
+            continue;
+        };
+        if let Some(next_ref) = dict.get_ref(b"Next") {
+            stack.push((next_ref.into(), depth));
+        }
+        if depth < MAX_OUTLINE_DEPTH
+            && let Some(child_ref) = dict.get_ref(b"First")
+        {
+            stack.push((child_ref.into(), depth + 1));
+        }
+        let title = dict
+            .get::<pdf_obj::String<'_>>(b"Title")
+            .map(|s| decode_pdf_string_bytes(s.as_bytes()).trim().to_string())
+            .unwrap_or_default();
+        if !title.is_empty()
+            && let Some(page_index) = extract_outline_dest_page(&dict, &page_ids, page_count)
+        {
+            out.push(OutlineItem {
+                title,
+                page_index,
+                level: depth.min(6),
+            });
+        }
+    }
+    out
+}
+
+/// Inspect a PDF once to obtain its bounded page count, per-page extracted
+/// searchable text, and genuine `/Outlines` bookmarks.
+pub fn inspect_pdf(pdf_bytes: Arc<Vec<u8>>, max_pages: usize) -> Option<PdfInspection> {
+    catch_unwind(AssertUnwindSafe(move || {
+        let pdf = Pdf::new(pdf_bytes).ok()?;
+        let pages = pdf.pages();
+        let page_count = pages.len().min(max_pages);
+        let page_texts: Vec<String> = pages
+            .iter()
+            .take(page_count)
+            .map(extract_page_text)
+            .collect();
+        let outline = extract_pdf_outline(&pdf, max_pages);
+        Some(PdfInspection {
+            page_count,
+            page_texts,
+            outline,
+        })
+    }))
+    .ok()
+    .flatten()
+}
+
 pub fn decode_raster_image(bytes: &[u8]) -> Result<RasterPage, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -661,5 +901,138 @@ mod tests {
             rgba: vec![0u8; 16],
         };
         assert!(bad.rotated_arbitrary_to_gpui(30.0, 0x141518).is_none());
+    }
+
+    fn build_test_pdf(page_texts: &[&str], with_outlines: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+
+        let push_obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, id: usize, body: &str| {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+
+        let page_count = page_texts.len();
+        let first_page_id = 3usize;
+        let first_stream_id = first_page_id + page_count;
+        let outlines_id = first_stream_id + page_count;
+
+        let catalog = if with_outlines {
+            format!("<< /Type /Catalog /Pages 2 0 R /Outlines {outlines_id} 0 R >>")
+        } else {
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string()
+        };
+        push_obj(&mut out, &mut offsets, 1, &catalog);
+
+        let kids: String = (0..page_count)
+            .map(|i| format!("{} 0 R", first_page_id + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        push_obj(
+            &mut out,
+            &mut offsets,
+            2,
+            &format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>"),
+        );
+
+        for i in 0..page_count {
+            let pid = first_page_id + i;
+            let sid = first_stream_id + i;
+            push_obj(
+                &mut out,
+                &mut offsets,
+                pid,
+                &format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 160] /Contents {sid} 0 R >>"
+                ),
+            );
+        }
+
+        for (i, text) in page_texts.iter().enumerate() {
+            let sid = first_stream_id + i;
+            let stream = format!("BT /F1 12 Tf 10 100 Td ({text}) Tj ET");
+            push_obj(
+                &mut out,
+                &mut offsets,
+                sid,
+                &format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            );
+        }
+
+        if with_outlines && page_count >= 2 {
+            let item1 = outlines_id + 1;
+            let item2 = outlines_id + 2;
+            push_obj(
+                &mut out,
+                &mut offsets,
+                outlines_id,
+                &format!("<< /Type /Outlines /First {item1} 0 R /Last {item2} 0 R /Count 2 >>"),
+            );
+            push_obj(
+                &mut out,
+                &mut offsets,
+                item1,
+                &format!(
+                    "<< /Title (Introduction) /Parent {outlines_id} 0 R /Next {item2} 0 R /Dest [{first_page_id} 0 R /Fit] >>"
+                ),
+            );
+            push_obj(
+                &mut out,
+                &mut offsets,
+                item2,
+                &format!(
+                    "<< /Title (Deep Dive) /Parent {outlines_id} 0 R /Prev {item1} 0 R /A << /S /GoTo /D [{} 0 R /Fit] >> >>",
+                    first_page_id + 1
+                ),
+            );
+        }
+
+        let xref_pos = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", offsets.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                offsets.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn extracts_real_pdf_text_and_bookmarks_without_fabricating_outline() {
+        let with_bm = Arc::new(build_test_pdf(
+            &["Hello RenkuOS Manual", "Chapter Two Quantum Notes"],
+            true,
+        ));
+        let info = inspect_pdf(Arc::clone(&with_bm), 100).expect("valid pdf");
+        assert_eq!(info.page_count, 2);
+        assert!(
+            info.page_texts[0].contains("Hello RenkuOS Manual"),
+            "got: {:?}",
+            info.page_texts[0]
+        );
+        assert!(
+            info.page_texts[1].contains("Quantum Notes"),
+            "got: {:?}",
+            info.page_texts[1]
+        );
+        assert_eq!(info.outline.len(), 2);
+        assert_eq!(info.outline[0].title, "Introduction");
+        assert_eq!(info.outline[0].page_index, 0);
+        assert_eq!(info.outline[1].title, "Deep Dive");
+        assert_eq!(info.outline[1].page_index, 1);
+
+        // PDF without /Outlines must return an empty outline (never fake "Section 1..8")
+        let no_bm = Arc::new(build_test_pdf(&["Plain Page One", "Plain Page Two"], false));
+        let info_no_bm = inspect_pdf(no_bm, 100).expect("valid pdf without outlines");
+        assert_eq!(info_no_bm.page_count, 2);
+        assert!(info_no_bm.outline.is_empty());
+        assert!(info_no_bm.page_texts[0].contains("Plain Page One"));
     }
 }

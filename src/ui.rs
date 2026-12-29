@@ -4,8 +4,9 @@
 #![forbid(unsafe_code)]
 
 use gpui::{
-    AnyWindowHandle, Bounds, Context, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, MouseButton, ObjectFit, ParentElement, Pixels, Render, RenderImage, SharedString,
+    AnyElement, AnyWindowHandle, Bounds, Context, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString,
     StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, px, rgb, rgba,
 };
 use gpui_renku::RenkuPlatform;
@@ -15,9 +16,7 @@ use renku_kit::{
     MenuBarState, MenuItem, TopMenu, renku_menu_bar_backdrop, renku_menu_bar_height,
     renku_menu_bar_with_submenus,
 };
-use renku_preview::document::{
-    DocumentTab, ExportFormat, OutlineItem, PageSlot, SidebarMode, ViewMode,
-};
+use renku_preview::document::{DocumentTab, ExportFormat, PageSlot, SidebarMode, ViewMode};
 use renku_preview::i18n::Catalog;
 use renku_preview::markup::{
     Annotation, AnnotationKind, source_to_view_rect, view_to_source_rect,
@@ -28,12 +27,13 @@ use renku_preview::open_dialog::{
 };
 use renku_preview::recent::RecentDocuments;
 use renku_preview::render::{
-    MAX_FILE_BYTES, MAX_RASTER_DIM, RasterPage, decode_raster_image, parse_pdf, pdf_page_count,
+    MAX_FILE_BYTES, MAX_RASTER_DIM, RasterPage, decode_raster_image, inspect_pdf, parse_pdf,
     read_regular_bounded, render_pdf_page, render_pdf_page_from_doc,
 };
 use renku_window::{PrintJob, compute_print_target_px, print_page_setup};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -44,6 +44,11 @@ const SIDEBAR_WIDTH: f32 = 210.0;
 const MAX_MAIN_IMAGE_CACHE: usize = 8;
 const MAX_PDF_PAGES: usize = 2_000;
 const MAX_OPEN_TABS: usize = 16;
+const MAX_SIDEBAR_THUMBNAILS: usize = 100;
+const THUMB_WINDOW_BEFORE: usize = 12;
+const THUMB_WINDOW_AFTER: usize = 16;
+const MAX_THUMB_CACHE: usize = 100;
+const MAX_DISPLAY_DIM: f32 = 2400.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewCmd {
@@ -116,12 +121,17 @@ pub struct PreviewView {
     active_tab: usize,
     next_tab_id: u64,
     dialog_open: bool,
+    auto_open_dialog_scheduled: bool,
     open_menu: Option<usize>,
     open_submenu: Option<usize>,
     recent_docs: RecentDocuments,
+    recent_storage_path: Option<PathBuf>,
     sidebar_open: bool,
     sidebar_user_override: bool,
     sidebar_mode: SidebarMode,
+    sidebar_scroll: ScrollHandle,
+    canvas_scroll: ScrollHandle,
+    pan_drag_start: Option<(Pixels, Pixels, Pixels, Pixels)>,
     markup_open: bool,
     adjust_open: bool,
     search_open: bool,
@@ -162,24 +172,57 @@ impl PreviewView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_recent_path(
+            platform,
+            theme,
+            catalog,
+            files,
+            RecentDocuments::default_storage_path(),
+            window,
+            cx,
+        )
+    }
+
+    fn new_with_recent_path(
+        platform: Rc<RenkuPlatform>,
+        theme: HaikuTheme,
+        catalog: Catalog,
+        files: Vec<PathBuf>,
+        recent_storage_path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let window_handle = window.window_handle();
         let initial_files = merge_open_paths(files, platform.poll_app_open_paths());
+        let had_initial_files = !initial_files.is_empty();
         let mut tabs = Vec::new();
         let mut next_tab_id = 1u64;
-        let mut recent_docs = RecentDocuments::load_default();
+        let mut recent_docs = recent_storage_path
+            .as_deref()
+            .map(RecentDocuments::load_from_file)
+            .unwrap_or_default();
         let mut recorded_any = false;
+        let mut failed_names = Vec::new();
         for path in initial_files.into_iter().take(MAX_OPEN_TABS) {
             if let Some(rt) = Self::open_file_tab(next_tab_id, path.clone()) {
                 recent_docs.record(path);
                 recorded_any = true;
                 tabs.push(rt);
                 next_tab_id += 1;
+            } else {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                failed_names.push(name);
             }
         }
-        if recorded_any {
-            recent_docs.save_default();
+        if recorded_any
+            && let Some(ref storage) = recent_storage_path
+        {
+            let _ = recent_docs.save_to_file(storage);
         }
         let initial_sidebar = tabs.first().is_some_and(|rt| rt.tab.page_count() > 1);
 
@@ -193,12 +236,17 @@ impl PreviewView {
             active_tab: 0,
             next_tab_id,
             dialog_open: false,
+            auto_open_dialog_scheduled: false,
             open_menu: None,
             open_submenu: None,
             recent_docs,
+            recent_storage_path,
             sidebar_open: initial_sidebar,
             sidebar_user_override: false,
             sidebar_mode: SidebarMode::Thumbnails,
+            sidebar_scroll: ScrollHandle::new(),
+            canvas_scroll: ScrollHandle::new(),
+            pan_drag_start: None,
             markup_open: false,
             adjust_open: false,
             search_open: false,
@@ -217,16 +265,33 @@ impl PreviewView {
             print_cancel: Arc::new(AtomicBool::new(false)),
             toast: None,
         };
+        if !failed_names.is_empty() {
+            let prefix = view.tr("Failed to open");
+            view.set_toast(format!("{prefix}: {}", failed_names.join(", ")));
+        }
         view.start_incoming_file_watcher(cx);
-        if view.tabs.is_empty() {
+        if view.tabs.is_empty() && !had_initial_files {
             // Wait briefly for the main window to activate AND for any Tracker
             // B_REFS_RECEIVED launch message to arrive before auto-opening the
-            // native Open File dialog.
+            // native Open File dialog. Never auto-open when explicit CLI paths
+            // were passed and failed to open.
+            view.auto_open_dialog_scheduled = true;
             view.open_file_dialog_delayed(Duration::from_millis(350), true, cx);
-        } else {
+        } else if !view.tabs.is_empty() {
             view.ensure_active_rendered();
         }
         view
+    }
+
+    fn save_recent_docs(&self) {
+        if let Some(ref storage) = self.recent_storage_path {
+            let _ = self.recent_docs.save_to_file(storage);
+        }
+    }
+
+    fn reset_canvas_scroll(&mut self) {
+        self.canvas_scroll.set_offset(Point::default());
+        self.pan_drag_start = None;
     }
 
     fn poll_incoming_paths(&self) -> Vec<String> {
@@ -250,7 +315,7 @@ impl PreviewView {
             }
         }
         if opened > 0 {
-            self.recent_docs.save_default();
+            self.save_recent_docs();
             self.sync_sidebar_for_active_tab();
             self.ensure_active_rendered();
         }
@@ -356,7 +421,7 @@ impl PreviewView {
                             }
                         }
                         if opened > 0 {
-                            view.recent_docs.save_default();
+                            view.save_recent_docs();
                             view.sync_sidebar_for_active_tab();
                             view.ensure_active_rendered();
                         }
@@ -410,13 +475,14 @@ impl PreviewView {
             return;
         };
         if self.open_or_focus_path(path.clone()) {
-            self.recent_docs.save_default();
+            self.save_recent_docs();
             self.cancel_rotation_anim(window);
+            self.reset_canvas_scroll();
             self.sync_sidebar_for_active_tab();
             self.ensure_active_rendered();
         } else {
             self.recent_docs.remove(&path);
-            self.recent_docs.save_default();
+            self.save_recent_docs();
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -434,26 +500,29 @@ impl PreviewView {
 
         if bytes.starts_with(b"%PDF-") {
             let arc = Arc::new(bytes);
-            let total = pdf_page_count(Arc::clone(&arc))?.min(MAX_PDF_PAGES);
+            let info = inspect_pdf(Arc::clone(&arc), MAX_PDF_PAGES)?;
+            let total = info.page_count;
             if total == 0 {
                 return None;
             }
             let pages: Vec<PageSlot> = (0..total)
-                .map(|i| PageSlot {
-                    source_index: i,
-                    rotation_deg: 0,
-                    label: format!("Page {}", i + 1),
-                    searchable_text: format!("{title} page {}", i + 1),
+                .map(|i| {
+                    let extracted = info.page_texts.get(i).map(String::as_str).unwrap_or("");
+                    let searchable_text = if extracted.is_empty() {
+                        format!("{title} page {}", i + 1)
+                    } else {
+                        format!("{extracted} {title} page {}", i + 1)
+                    };
+                    PageSlot {
+                        source_index: i,
+                        rotation_deg: 0,
+                        label: format!("Page {}", i + 1),
+                        searchable_text,
+                    }
                 })
                 .collect();
             let mut tab = DocumentTab::new(id, title, Some(path), true, pages);
-            tab.outline = (0..total.min(8))
-                .map(|i| OutlineItem {
-                    title: format!("Section {}", i + 1),
-                    page_index: i,
-                    level: 0,
-                })
-                .collect();
+            tab.outline = info.outline;
             Some(TabRuntime {
                 tab,
                 pdf_bytes: Some(arc),
@@ -498,6 +567,7 @@ impl PreviewView {
             .extend(removed.main_images.into_values());
         self.pending_drop_images
             .extend(removed.thumb_images.into_values());
+        self.reset_canvas_scroll();
         if self.tabs.is_empty() {
             self.active_tab = 0;
             self.markup_open = false;
@@ -522,8 +592,17 @@ impl PreviewView {
         let cur_idx = rt.tab.current_page;
         let source_indices: Vec<usize> = rt.tab.pages.iter().map(|p| p.source_index).collect();
 
-        // Render thumbnails (capped to first 12 for instant startup)
-        for &src_idx in source_indices.iter().take(12) {
+        // Lazily render thumbnails in a generous window around the active page
+        // (supporting documents well past 12 pages while keeping startup snappy).
+        let win_start = cur_idx.saturating_sub(THUMB_WINDOW_BEFORE);
+        let win_end = (cur_idx + THUMB_WINDOW_AFTER + 1).min(source_indices.len());
+        let mut thumb_targets: Vec<usize> = source_indices[win_start..win_end].to_vec();
+        for &first_src in source_indices.iter().take(4) {
+            if !thumb_targets.contains(&first_src) {
+                thumb_targets.push(first_src);
+            }
+        }
+        for src_idx in thumb_targets {
             if !rt.thumb_images.contains_key(&src_idx) {
                 let page_raster = if let Some(existing) = rt.raster_pages.get(&src_idx) {
                     Some(existing.clone())
@@ -537,6 +616,22 @@ impl PreviewView {
                     if let Some(img) =
                         rp.to_gpui_image(&rt.tab.adjustments, src_idx, &rt.tab.annotations, 0)
                     {
+                        if rt.thumb_images.len() >= MAX_THUMB_CACHE {
+                            let active_src = rt
+                                .tab
+                                .pages
+                                .get(cur_idx)
+                                .map(|p| p.source_index)
+                                .unwrap_or(0);
+                            if let Some(&farthest) = rt
+                                .thumb_images
+                                .keys()
+                                .max_by_key(|k| k.abs_diff(active_src))
+                                && let Some(evicted) = rt.thumb_images.remove(&farthest)
+                            {
+                                self.pending_drop_images.push(evicted);
+                            }
+                        }
                         rt.thumb_images.insert(src_idx, img);
                     }
                 }
@@ -969,7 +1064,7 @@ impl PreviewView {
             PreviewCmd::OpenRecent(idx) => self.open_recent_index(idx, window),
             PreviewCmd::ClearRecent => {
                 self.recent_docs.clear();
-                self.recent_docs.save_default();
+                self.save_recent_docs();
                 self.set_toast("Cleared recent documents");
             }
             PreviewCmd::CloseTab => {
@@ -1073,6 +1168,7 @@ impl PreviewView {
             PreviewCmd::ZoomActual => {
                 if let Some(rt) = self.tabs.get_mut(self.active_tab) {
                     rt.tab.set_zoom(1.0);
+                    self.reset_canvas_scroll();
                     self.ensure_active_rendered();
                 }
             }
@@ -1082,6 +1178,7 @@ impl PreviewView {
                 {
                     rt.tab.current_page -= 1;
                     self.cancel_rotation_anim(window);
+                    self.reset_canvas_scroll();
                     self.ensure_active_rendered();
                 }
             }
@@ -1091,6 +1188,7 @@ impl PreviewView {
                 {
                     rt.tab.current_page += 1;
                     self.cancel_rotation_anim(window);
+                    self.reset_canvas_scroll();
                     self.ensure_active_rendered();
                 }
             }
@@ -1102,14 +1200,14 @@ impl PreviewView {
             }
             PreviewCmd::FlipHorizontal => {
                 if let Some(rt) = self.tabs.get_mut(self.active_tab) {
-                    rt.tab.adjustments.flip_h = !rt.tab.adjustments.flip_h;
+                    rt.tab.toggle_flip_horizontal();
                     self.cancel_rotation_anim(window);
                     self.invalidate_active_renders();
                 }
             }
             PreviewCmd::FlipVertical => {
                 if let Some(rt) = self.tabs.get_mut(self.active_tab) {
-                    rt.tab.adjustments.flip_v = !rt.tab.adjustments.flip_v;
+                    rt.tab.toggle_flip_vertical();
                     self.cancel_rotation_anim(window);
                     self.invalidate_active_renders();
                 }
@@ -1515,9 +1613,118 @@ fn compute_page_display_size(
     };
     let max_base_h = canvas_h.max(180.0);
     let base_scale = (max_base_w / ew).min(max_base_h / eh);
-    let w = (ew * base_scale * zoom).clamp(140.0, 1440.0);
-    let h = (eh * base_scale * zoom).clamp(120.0, 1240.0);
+    let raw_w = ew * base_scale * zoom;
+    let raw_h = eh * base_scale * zoom;
+    let down_cap = (MAX_DISPLAY_DIM / raw_w.max(raw_h).max(1.0)).min(1.0);
+    let w = (raw_w * down_cap).max(140.0);
+    let h = (raw_h * down_cap).max(120.0);
     (w.round(), h.round())
+}
+
+fn sidebar_page_range(total_pages: usize, current_page: usize, max_items: usize) -> Range<usize> {
+    if total_pages <= max_items || max_items == 0 {
+        return 0..total_pages;
+    }
+    let half = max_items / 2;
+    let max_start = total_pages - max_items;
+    let start = current_page.saturating_sub(half).min(max_start);
+    start..(start + max_items)
+}
+
+fn render_annotation_overlay(
+    a: Annotation,
+    vx: f32,
+    vy: f32,
+    vw: f32,
+    vh: f32,
+    page_w: f32,
+    page_h: f32,
+) -> AnyElement {
+    let base = div()
+        .id(SharedString::from(format!("annot-{}", a.id)))
+        .absolute()
+        .left(px(vx * page_w))
+        .top(px(vy * page_h))
+        .w(px((vw * page_w).max(6.0)))
+        .h(px((vh * page_h).max(6.0)));
+
+    match a.kind {
+        AnnotationKind::Redact => base.bg(rgba(0x000000FF)).into_any_element(),
+        AnnotationKind::Highlight => base
+            .rounded(px(2.0))
+            .bg(rgba((a.color_rgb << 8) | 0x66))
+            .into_any_element(),
+        AnnotationKind::Underline => base
+            .flex()
+            .flex_col()
+            .justify_end()
+            .child(div().w_full().h(px(2.5)).bg(rgb(a.color_rgb)))
+            .into_any_element(),
+        AnnotationKind::Strikethrough => base
+            .flex()
+            .items_center()
+            .child(div().w_full().h(px(2.0)).bg(rgb(a.color_rgb)))
+            .into_any_element(),
+        AnnotationKind::Rectangle => base
+            .rounded(px(2.0))
+            .bg(rgba((a.color_rgb << 8) | 0x18))
+            .border_2()
+            .border_color(rgb(a.color_rgb))
+            .into_any_element(),
+        AnnotationKind::Arrow => base
+            .flex()
+            .items_center()
+            .child(div().flex_1().h(px(2.5)).bg(rgb(a.color_rgb)))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(a.color_rgb))
+                    .child("▶"),
+            )
+            .into_any_element(),
+        AnnotationKind::StickyNote | AnnotationKind::Callout => base
+            .rounded(px(4.0))
+            .bg(rgb(0xFEF08A))
+            .border_1()
+            .border_color(rgb(0xCA8A04))
+            .px(px(5.0))
+            .py(px(3.0))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(div().w_full().h(px(3.0)).rounded(px(1.0)).bg(rgb(0xEAB308)))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x422006))
+                    .child(a.text),
+            )
+            .into_any_element(),
+        AnnotationKind::FreehandPen => base
+            .rounded(px(6.0))
+            .bg(rgba((a.color_rgb << 8) | 0x22))
+            .border_1()
+            .border_color(rgba((a.color_rgb << 8) | 0x99))
+            .px(px(4.0))
+            .flex()
+            .items_center()
+            .child(div().w_full().h(px(3.0)).rounded_full().bg(rgb(a.color_rgb)))
+            .into_any_element(),
+        AnnotationKind::Signature => base
+            .bg(rgba((a.color_rgb << 8) | 0x14))
+            .border_b_1()
+            .border_color(rgb(a.color_rgb))
+            .px(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .italic()
+            .text_color(rgb(a.color_rgb))
+            .child(a.text)
+            .into_any_element(),
+    }
 }
 
 fn normalized_click_coords(
@@ -1745,6 +1952,7 @@ impl Render for PreviewView {
                         .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.cancel_rotation_anim(window);
+                            this.reset_canvas_scroll();
                             this.active_tab = i;
                             this.sync_sidebar_for_active_tab();
                             this.ensure_active_rendered();
@@ -1845,20 +2053,30 @@ impl Render for PreviewView {
                                     cx.notify();
                                 }))
                         }))
-                        .child(self.strip_btn(
-                            "btn-markup-undo",
-                            &self.tr("Undo"),
-                            false,
-                            pal,
-                            cx,
-                            |this| {
-                                if let Some(rt) = this.tabs.get_mut(this.active_tab)
-                                    && rt.tab.undo()
-                                {
-                                    this.invalidate_active_renders();
-                                }
-                            },
-                        ))
+                        .child({
+                            let can_undo = caps.can_undo;
+                            let mut btn = div()
+                                .id("btn-markup-undo")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(rgb(pal.border))
+                                .bg(rgb(pal.toolbar))
+                                .text_xs()
+                                .text_color(rgb(if can_undo { pal.text } else { pal.muted }))
+                                .child(self.tr("Undo"));
+                            if can_undo {
+                                btn = btn.cursor_pointer().on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.execute_cmd(PreviewCmd::Undo, window, cx);
+                                    },
+                                ));
+                            } else {
+                                btn = btn.opacity(0.45);
+                            }
+                            btn
+                        })
                         .child(self.strip_btn("btn-markup-close", "×", false, pal, cx, |this| {
                             this.markup_open = false;
                         })),
@@ -1925,12 +2143,11 @@ impl Render for PreviewView {
                             pal,
                             cx,
                             |this| {
-                                if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                                    rt.tab.adjustments.exposure = 0.0;
-                                    rt.tab.adjustments.contrast = 0.0;
-                                    rt.tab.adjustments.saturation = 0.0;
+                                if let Some(rt) = this.tabs.get_mut(this.active_tab)
+                                    && rt.tab.reset_color_adjustments()
+                                {
+                                    this.invalidate_active_renders();
                                 }
-                                this.invalidate_active_renders();
                             },
                         ))
                         .child(self.strip_btn("btn-adj-close", "×", false, pal, cx, |this| {
@@ -2029,6 +2246,7 @@ impl Render for PreviewView {
             let mut sb = div()
                 .w(px(SIDEBAR_WIDTH))
                 .h_full()
+                .min_h(px(0.0))
                 .bg(rgb(pal.sidebar))
                 .border_r_1()
                 .border_color(rgb(pal.border))
@@ -2038,6 +2256,7 @@ impl Render for PreviewView {
                 .gap(px(10.0))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .gap(px(4.0))
                         .child(self.strip_btn(
@@ -2062,84 +2281,157 @@ impl Render for PreviewView {
                         )),
                 );
 
+            let mut scroll_list = div()
+                .id("sidebar-scroll-list")
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.sidebar_scroll)
+                .flex()
+                .flex_col()
+                .gap(px(8.0));
+
             if let Some(rt) = self.tabs.get(self.active_tab) {
                 match self.sidebar_mode {
                     SidebarMode::Thumbnails => {
-                        let items: Vec<(usize, String, Option<Arc<RenderImage>>)> = rt
-                            .tab
-                            .pages
-                            .iter()
-                            .enumerate()
-                            .take(12)
-                            .map(|(i, p)| {
-                                (i, p.label.clone(), rt.thumb_images.get(&p.source_index).cloned())
+                        let range = sidebar_page_range(
+                            rt.tab.pages.len(),
+                            cur_page,
+                            MAX_SIDEBAR_THUMBNAILS,
+                        );
+                        let items: Vec<(usize, String, Option<Arc<RenderImage>>)> = range
+                            .filter_map(|i| {
+                                let p = rt.tab.pages.get(i)?;
+                                Some((
+                                    i,
+                                    p.label.clone(),
+                                    rt.thumb_images.get(&p.source_index).cloned(),
+                                ))
                             })
                             .collect();
-                        sb = sb.children(items.into_iter().map(|(i, label, thumb)| {
-                            let active = i == cur_page;
-                            div()
-                                .id(SharedString::from(format!("thumb-{i}")))
-                                .p(px(6.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(4.0))
-                                .border_2()
-                                .border_color(rgb(if active { pal.accent } else { pal.border }))
-                                .bg(rgb(pal.surface))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.cancel_rotation_anim(window);
-                                    if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                                        rt.tab.current_page = i;
-                                    }
-                                    this.ensure_active_rendered();
-                                    cx.notify();
-                                }))
-                                .children(thumb.map(|t| {
+                        scroll_list = scroll_list.children(items.into_iter().map(
+                            |(i, label, thumb)| {
+                                let active = i == cur_page;
+                                let preview_box = if let Some(t) = thumb {
                                     img(t)
                                         .w(px(110.0))
                                         .h(px(130.0))
                                         .object_fit(ObjectFit::Contain)
                                         .rounded(px(3.0))
-                                }))
-                                .child(
+                                        .into_any_element()
+                                } else {
                                     div()
+                                        .w(px(110.0))
+                                        .h(px(130.0))
+                                        .rounded(px(3.0))
+                                        .bg(rgb(pal.toolbar))
+                                        .border_1()
+                                        .border_color(rgb(pal.border))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .text_xs()
-                                        .text_color(rgb(if active { pal.accent } else { pal.muted }))
-                                        .child(label),
-                                )
-                        }));
+                                        .text_color(rgb(pal.muted))
+                                        .child(format!("{}", i + 1))
+                                        .into_any_element()
+                                };
+                                div()
+                                    .id(SharedString::from(format!("thumb-{i}")))
+                                    .flex_shrink_0()
+                                    .p(px(6.0))
+                                    .rounded(px(6.0))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .border_2()
+                                    .border_color(rgb(if active { pal.accent } else { pal.border }))
+                                    .bg(rgb(pal.surface))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.cancel_rotation_anim(window);
+                                        this.reset_canvas_scroll();
+                                        if let Some(rt) = this.tabs.get_mut(this.active_tab) {
+                                            rt.tab.current_page = i;
+                                        }
+                                        this.ensure_active_rendered();
+                                        cx.notify();
+                                    }))
+                                    .child(preview_box)
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(if active {
+                                                pal.accent
+                                            } else {
+                                                pal.muted
+                                            }))
+                                            .child(label),
+                                    )
+                            },
+                        ));
                     }
                     SidebarMode::Outline => {
                         let outline = rt.tab.outline.clone();
-                        sb = sb.children(outline.into_iter().enumerate().map(|(i, item)| {
-                            let active = item.page_index == cur_page;
-                            div()
-                                .id(SharedString::from(format!("outline-{i}")))
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .rounded(px(5.0))
-                                .cursor_pointer()
-                                .text_xs()
-                                .bg(rgb(if active { pal.accent } else { pal.sidebar }))
-                                .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.cancel_rotation_anim(window);
-                                    if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                                        rt.tab.current_page = item
-                                            .page_index
-                                            .min(rt.tab.page_count().saturating_sub(1));
-                                    }
-                                    this.ensure_active_rendered();
-                                    cx.notify();
-                                }))
-                                .child(item.title)
-                        }));
+                        if outline.is_empty() {
+                            scroll_list = scroll_list.child(
+                                div()
+                                    .id("outline-empty")
+                                    .px(px(8.0))
+                                    .py(px(16.0))
+                                    .text_xs()
+                                    .text_color(rgb(pal.muted))
+                                    .child(self.tr("No outline available")),
+                            );
+                        } else {
+                            scroll_list = scroll_list.children(outline.into_iter().enumerate().map(
+                                |(i, item)| {
+                                    let active = item.page_index == cur_page;
+                                    let indent = 8.0 + f32::from(item.level.min(6)) * 12.0;
+                                    div()
+                                        .id(SharedString::from(format!("outline-{i}")))
+                                        .flex_shrink_0()
+                                        .pl(px(indent))
+                                        .pr(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(5.0))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .text_xs()
+                                        .bg(rgb(if active { pal.accent } else { pal.sidebar }))
+                                        .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.cancel_rotation_anim(window);
+                                            this.reset_canvas_scroll();
+                                            if let Some(rt) = this.tabs.get_mut(this.active_tab) {
+                                                rt.tab.current_page = item
+                                                    .page_index
+                                                    .min(rt.tab.page_count().saturating_sub(1));
+                                            }
+                                            this.ensure_active_rendered();
+                                            cx.notify();
+                                        }))
+                                        .child(item.title)
+                                        .child(
+                                            div()
+                                                .text_color(rgb(if active {
+                                                    0xE2E8F0
+                                                } else {
+                                                    pal.muted
+                                                }))
+                                                .child(format!("{}", item.page_index + 1)),
+                                        )
+                                },
+                            ));
+                        }
                     }
                 }
             }
+            sb = sb.child(scroll_list);
             sb.animated("preview-sidebar", Motion::snappy())
                 .transition(true, Transition::opacity_from(0.55))
         });
@@ -2192,6 +2484,8 @@ impl Render for PreviewView {
         // Main Document Canvas
         self.page_bounds.borrow_mut().clear();
         let mut canvas_pages = Vec::new();
+        let mut pages_total_w = 0.0_f32;
+        let mut pages_max_h = 0.0_f32;
         if let Some(rt) = self.tabs.get(self.active_tab) {
             let target_dim = (840.0 * rt.tab.zoom).clamp(320.0, 2200.0) as u32;
             let key_bucket = target_dim / 64;
@@ -2214,9 +2508,15 @@ impl Render for PreviewView {
                             two_page,
                             avail_canvas,
                         );
+                        if !canvas_pages.is_empty() {
+                            pages_total_w += 16.0;
+                        }
+                        pages_total_w += rot_w;
+                        pages_max_h = pages_max_h.max(rot_h);
                         canvas_pages.push(
                             div()
                                 .id(SharedString::from(format!("page-rot-{slot_idx}")))
+                                .flex_shrink_0()
                                 .relative()
                                 .w(px(rot_w))
                                 .h(px(rot_h))
@@ -2236,6 +2536,11 @@ impl Render for PreviewView {
                         two_page,
                         avail_canvas,
                     );
+                    if !canvas_pages.is_empty() {
+                        pages_total_w += 16.0;
+                    }
+                    pages_total_w += page_w;
+                    pages_max_h = pages_max_h.max(page_h);
                     let page_img = rt
                         .main_images
                         .get(&(src_idx, key_bucket, slot.rotation_deg))
@@ -2263,6 +2568,7 @@ impl Render for PreviewView {
                     let slot_rot = slot.rotation_deg;
                     let mut frame = div()
                         .id(SharedString::from(format!("page-slot-{slot_idx}")))
+                        .flex_shrink_0()
                         .relative()
                         .w(px(page_w))
                         .h(px(page_h))
@@ -2277,28 +2583,7 @@ impl Render for PreviewView {
                             let (vx, vy, vw, vh) = source_to_view_rect(
                                 a.x, a.y, a.w, a.h, flip_h, flip_v, slot_rot,
                             );
-                            let bg = if a.kind == AnnotationKind::Redact {
-                                rgba(0x000000FF)
-                            } else {
-                                rgba((a.color_rgb << 8) | 0x99)
-                            };
-                            div()
-                                .absolute()
-                                .left(px(vx * page_w))
-                                .top(px(vy * page_h))
-                                .w(px(vw * page_w))
-                                .h(px(vh * page_h))
-                                .rounded(px(3.0))
-                                .bg(bg)
-                                .px(px(4.0))
-                                .py(px(2.0))
-                                .text_xs()
-                                .text_color(rgb(0x1C1E21))
-                                .child(if a.kind == AnnotationKind::StickyNote {
-                                    a.text
-                                } else {
-                                    String::new()
-                                })
+                            render_annotation_overlay(a, vx, vy, vw, vh, page_w, page_h)
                         }));
 
                     if markup_active {
@@ -2358,6 +2643,57 @@ impl Render for PreviewView {
             });
 
         let workspace = if has_doc {
+            let mut canvas_area = div()
+                .id("preview-canvas-scroll")
+                .flex_1()
+                .h_full()
+                .min_w(px(0.0))
+                .min_h(px(0.0))
+                .bg(rgb(pal.canvas))
+                .overflow_scroll()
+                .track_scroll(&self.canvas_scroll);
+            if !self.markup_open {
+                canvas_area = canvas_area
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, _, _| {
+                            let max_off = this.canvas_scroll.max_offset();
+                            if max_off.x > px(0.5) || max_off.y > px(0.5) {
+                                let cur = this.canvas_scroll.offset();
+                                this.pan_drag_start =
+                                    Some((ev.position.x, ev.position.y, cur.x, cur.y));
+                            }
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                        let Some((sx, sy, ox, oy)) = this.pan_drag_start else {
+                            return;
+                        };
+                        if ev.pressed_button != Some(MouseButton::Left) {
+                            this.pan_drag_start = None;
+                            return;
+                        }
+                        let max_off = this.canvas_scroll.max_offset();
+                        let nx = (ox + (ev.position.x - sx)).clamp(-max_off.x, px(0.0));
+                        let ny = (oy + (ev.position.y - sy)).clamp(-max_off.y, px(0.0));
+                        this.canvas_scroll.set_offset(Point::new(nx, ny));
+                        cx.notify();
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, _| {
+                            this.pan_drag_start = None;
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _: &MouseUpEvent, _, _| {
+                            this.pan_drag_start = None;
+                        }),
+                    );
+            }
+            let inner_w = (pages_total_w + 40.0).max(avail_canvas.0 + 40.0);
+            let inner_h = (pages_max_h + 40.0).max(avail_canvas.1 + 40.0);
             div()
                 .flex_1()
                 .w_full()
@@ -2366,17 +2702,18 @@ impl Render for PreviewView {
                 .overflow_hidden()
                 .children(sidebar)
                 .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .bg(rgb(pal.canvas))
-                        .p(px(20.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(16.0))
-                        .overflow_hidden()
-                        .children(canvas_pages),
+                    canvas_area.child(
+                        div()
+                            .w(px(inner_w))
+                            .h(px(inner_h))
+                            .flex_shrink_0()
+                            .p(px(20.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(16.0))
+                            .children(canvas_pages),
+                    ),
                 )
                 .into_any_element()
         } else {
@@ -2526,10 +2863,11 @@ impl PreviewView {
                     .border_color(rgb(pal.border))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                            mutate(&mut rt.tab.adjustments, -0.2);
+                        if let Some(rt) = this.tabs.get_mut(this.active_tab)
+                            && rt.tab.adjust_color(|a| mutate(a, -0.2))
+                        {
+                            this.invalidate_active_renders();
                         }
-                        this.invalidate_active_renders();
                         cx.notify();
                     }))
                     .child("-"),
@@ -2553,10 +2891,11 @@ impl PreviewView {
                     .border_color(rgb(pal.border))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(rt) = this.tabs.get_mut(this.active_tab) {
-                            mutate(&mut rt.tab.adjustments, 0.2);
+                        if let Some(rt) = this.tabs.get_mut(this.active_tab)
+                            && rt.tab.adjust_color(|a| mutate(a, 0.2))
+                        {
+                            this.invalidate_active_renders();
                         }
-                        this.invalidate_active_renders();
                         cx.notify();
                     }))
                     .child("+"),
@@ -2567,6 +2906,7 @@ impl PreviewView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::AppContext;
 
     #[test]
     fn builds_four_haiku_menus_with_consistent_command_table_and_enable_states() {
@@ -2721,5 +3061,1012 @@ mod tests {
         assert_eq!(step_search_match(&matches, 2, 1), Some((0, 1)));
         assert_eq!(step_search_match(&matches, 0, -1), Some((2, 7)));
         assert_eq!(step_search_match(&[], 0, 1), None);
+    }
+
+    fn make_pdf_bytes(page_texts: &[&str], with_outlines: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut offsets = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let push_obj = |out: &mut Vec<u8>, offsets: &mut Vec<usize>, id: usize, body: &str| {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+        };
+        let n = page_texts.len();
+        let first_page = 3usize;
+        let first_stream = first_page + n;
+        let outlines_id = first_stream + n;
+        let catalog = if with_outlines && n >= 2 {
+            format!("<< /Type /Catalog /Pages 2 0 R /Outlines {outlines_id} 0 R >>")
+        } else {
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string()
+        };
+        push_obj(&mut out, &mut offsets, 1, &catalog);
+        let kids: String = (0..n)
+            .map(|i| format!("{} 0 R", first_page + i))
+            .collect::<Vec<_>>()
+            .join(" ");
+        push_obj(
+            &mut out,
+            &mut offsets,
+            2,
+            &format!("<< /Type /Pages /Kids [{kids}] /Count {n} >>"),
+        );
+        for i in 0..n {
+            push_obj(
+                &mut out,
+                &mut offsets,
+                first_page + i,
+                &format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 240 160] /Contents {} 0 R >>",
+                    first_stream + i
+                ),
+            );
+        }
+        for (i, text) in page_texts.iter().enumerate() {
+            let stream = format!("BT /F1 12 Tf 10 100 Td ({text}) Tj ET");
+            push_obj(
+                &mut out,
+                &mut offsets,
+                first_stream + i,
+                &format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+            );
+        }
+        if with_outlines && n >= 2 {
+            let item1 = outlines_id + 1;
+            let item2 = outlines_id + 2;
+            push_obj(
+                &mut out,
+                &mut offsets,
+                outlines_id,
+                &format!("<< /Type /Outlines /First {item1} 0 R /Last {item2} 0 R /Count 2 >>"),
+            );
+            push_obj(
+                &mut out,
+                &mut offsets,
+                item1,
+                &format!(
+                    "<< /Title (Cover) /Parent {outlines_id} 0 R /Next {item2} 0 R /Dest [{first_page} 0 R /Fit] >>"
+                ),
+            );
+            push_obj(
+                &mut out,
+                &mut offsets,
+                item2,
+                &format!(
+                    "<< /Title (Appendix) /Parent {outlines_id} 0 R /Prev {item1} 0 R /Dest [{} 0 R /Fit] >>",
+                    first_page + n - 1
+                ),
+            );
+        }
+        let xref_pos = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n", offsets.len() + 1).as_bytes());
+        out.extend_from_slice(b"0000000000 65535 f \n");
+        for off in &offsets {
+            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                offsets.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn sidebar_page_range_supports_more_than_twelve_pages_and_centers_large_docs() {
+        assert_eq!(sidebar_page_range(16, 0, MAX_SIDEBAR_THUMBNAILS), 0..16);
+        assert_eq!(sidebar_page_range(100, 50, MAX_SIDEBAR_THUMBNAILS), 0..100);
+        assert_eq!(sidebar_page_range(500, 0, MAX_SIDEBAR_THUMBNAILS), 0..100);
+        assert_eq!(sidebar_page_range(500, 250, MAX_SIDEBAR_THUMBNAILS), 200..300);
+        assert_eq!(sidebar_page_range(500, 499, MAX_SIDEBAR_THUMBNAILS), 400..500);
+    }
+
+    fn test_mouse_down(button: MouseButton, x: f32, y: f32) -> gpui::PlatformInput {
+        gpui::PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        })
+    }
+
+    fn test_mouse_move(pressed: Option<MouseButton>, x: f32, y: f32) -> gpui::PlatformInput {
+        gpui::PlatformInput::MouseMove(MouseMoveEvent {
+            position: Point::new(px(x), px(y)),
+            pressed_button: pressed,
+            modifiers: gpui::Modifiers::default(),
+        })
+    }
+
+    fn test_mouse_up(button: MouseButton, x: f32, y: f32) -> gpui::PlatformInput {
+        gpui::PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: gpui::Modifiers::default(),
+            click_count: 1,
+        })
+    }
+
+    fn test_click(x: f32, y: f32) -> [gpui::PlatformInput; 2] {
+        [
+            test_mouse_down(MouseButton::Left, x, y),
+            test_mouse_up(MouseButton::Left, x, y),
+        ]
+    }
+
+    fn test_scroll(x: f32, y: f32, delta_x: f32, delta_y: f32) -> gpui::PlatformInput {
+        gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+            position: Point::new(px(x), px(y)),
+            delta: gpui::ScrollDelta::Pixels(Point::new(px(delta_x), px(delta_y))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        })
+    }
+
+    fn test_key(key: &str, key_char: Option<&str>, mods: gpui::Modifiers) -> gpui::PlatformInput {
+        gpui::PlatformInput::KeyDown(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: mods,
+                key: key.to_string(),
+                key_char: key_char.map(str::to_string),
+            },
+            is_held: false,
+            prefer_character_input: false,
+        })
+    }
+
+    fn make_png_file(path: &std::path::Path, w: u32, h: u32) {
+        let page = RasterPage {
+            width: w,
+            height: h,
+            rgba: vec![200u8; (w * h * 4) as usize],
+        };
+        page.export_to_file(
+            path,
+            ExportFormat::Png,
+            &renku_preview::document::ImageAdjustments::default(),
+            0,
+            &[],
+            0,
+        )
+        .unwrap();
+    }
+
+    fn run_headless_window(
+        files: Vec<PathBuf>,
+        recent_storage: PathBuf,
+        f: impl FnOnce(gpui::WindowHandle<PreviewView>, &mut gpui::AsyncApp) + 'static,
+    ) {
+        use gpui::{AppContext, Application, WindowBounds, WindowOptions, size};
+        let platform = RenkuPlatform::new_headless_software(2);
+        let platform_for_app = platform.clone();
+        let passed = Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+
+        Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, size(px(1080.0), px(680.0)), cx);
+            let open_task = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let theme = HaikuTheme::light();
+                    let catalog = Catalog::default();
+                    cx.new(|cx| {
+                        PreviewView::new_with_recent_path(
+                            platform_for_app,
+                            theme,
+                            catalog,
+                            files,
+                            Some(recent_storage),
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+            let passed_win = passed_app.clone();
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                f(handle, cx);
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert!(passed.get(), "headless GPUI test callback did not finish");
+    }
+
+    fn draw_win(cx: &mut gpui::AsyncApp, win: AnyWindowHandle) {
+        let _ = cx.update_window(win, |_, window, cx| {
+            let _ = window.draw(cx);
+        });
+    }
+
+    fn dispatch_win(cx: &mut gpui::AsyncApp, win: AnyWindowHandle, ev: gpui::PlatformInput) {
+        let _ = cx.update_window(win, |_, window, cx| {
+            window.dispatch_event(ev, cx);
+        });
+    }
+
+    fn click_win(cx: &mut gpui::AsyncApp, win: AnyWindowHandle, x: f32, y: f32) {
+        for ev in test_click(x, y) {
+            dispatch_win(cx, win, ev);
+        }
+    }
+
+    #[test]
+    fn corrupt_cli_file_shows_error_toast_and_suppresses_filepanel_auto_open() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_preview_corrupt_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let corrupt = dir.join("corrupt.pdf");
+        std::fs::write(&corrupt, b"%PDF-1.4\ntruncated-corrupt").unwrap();
+        let recent = dir.join("recent.txt");
+
+        run_headless_window(vec![corrupt], recent.clone(), |handle, cx| {
+            let win: AnyWindowHandle = handle.into();
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(view.tabs.is_empty());
+                assert!(
+                    !view.auto_open_dialog_scheduled,
+                    "corrupt CLI path must NOT auto-open filepanel"
+                );
+                assert!(
+                    view.toast
+                        .as_ref()
+                        .is_some_and(|(m, _)| m.contains("Failed to open")
+                            && m.contains("corrupt.pdf")),
+                    "expected error toast, got: {:?}",
+                    view.toast
+                );
+            });
+        });
+
+        // Launching with zero CLI files DOES schedule auto-open filepanel
+        run_headless_window(Vec::new(), recent, |handle, cx| {
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(view.tabs.is_empty());
+                assert!(
+                    view.auto_open_dialog_scheduled,
+                    "empty launch with no CLI paths should schedule filepanel auto-open"
+                );
+                assert!(view.toast.is_none());
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menubar_open_hover_dismiss_and_open_recent_clear_recent_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_preview_menu_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_a = dir.join("recent_alpha.pdf");
+        std::fs::write(&pdf_a, make_pdf_bytes(&["Alpha Doc"], false)).unwrap();
+        let pdf_b = dir.join("open_beta.pdf");
+        std::fs::write(&pdf_b, make_pdf_bytes(&["Beta Doc"], false)).unwrap();
+        let recent_file = dir.join("recent_documents.txt");
+
+        // Pre-populate recent_documents.txt with pdf_a
+        let mut seed_recent = RecentDocuments::new();
+        seed_recent.record(pdf_a.clone());
+        seed_recent.save_to_file(&recent_file).unwrap();
+
+        let recent_check = recent_file.clone();
+        run_headless_window(vec![pdf_b], recent_file, move |handle, cx| {
+            let win: AnyWindowHandle = handle.into();
+            draw_win(cx, win);
+
+            // 1. Click File menu -> open_menu == Some(0)
+            dispatch_win(cx, win, test_mouse_down(MouseButton::Left, 18.0, 10.0));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.open_menu, Some(0));
+            });
+
+            // 2. Hover across Edit, View, Tools top menus
+            dispatch_win(cx, win, test_mouse_move(None, 52.0, 10.0));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.open_menu, Some(1));
+            });
+            dispatch_win(cx, win, test_mouse_move(None, 92.0, 10.0));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.open_menu, Some(2));
+            });
+
+            // 3. Escape dismisses open menu
+            dispatch_win(cx, win, test_key("escape", None, gpui::Modifiers::default()));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.open_menu, None);
+            });
+
+            // 4. Open File -> hover Open Recent -> click recent_alpha.pdf in submenu
+            let bar_h = renku_menu_bar_height(&HaikuTheme::light());
+            dispatch_win(cx, win, test_mouse_down(MouseButton::Left, 18.0, 10.0));
+            draw_win(cx, win);
+            // Open Recent is item index 1 in File dropdown (row height ~24px)
+            let open_recent_y = bar_h + 36.0;
+            dispatch_win(cx, win, test_mouse_move(None, 60.0, open_recent_y));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(
+                    view.open_submenu,
+                    Some(1),
+                    "hovering Open Recent must open its cascading submenu"
+                );
+            });
+            // Submenu opens to the right of the File popup (~200-260px); recent_alpha.pdf is item 1 (beta is 0)
+            // Find submenu popup x by probing right of dropdown width (popup_w ~180..220)
+            dispatch_win(
+                cx,
+                win,
+                test_mouse_down(MouseButton::Left, 240.0, open_recent_y + 24.0),
+            );
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(
+                    view.tabs.len(),
+                    2,
+                    "clicking recent_alpha.pdf in Open Recent submenu must open a 2nd tab"
+                );
+                assert_eq!(view.tabs[view.active_tab].tab.title, "recent_alpha.pdf");
+            });
+
+            // 5. Open File -> hover Open Recent -> click Clear Recent and verify disk persistence
+            dispatch_win(cx, win, test_mouse_down(MouseButton::Left, 18.0, 10.0));
+            draw_win(cx, win);
+            dispatch_win(cx, win, test_mouse_move(None, 60.0, open_recent_y));
+            draw_win(cx, win);
+            // Submenu items: [0] 22px, [1] 22px, Separator 7px, [3] Clear Recent at bar_h + 88
+            dispatch_win(
+                cx,
+                win,
+                test_mouse_down(MouseButton::Left, 240.0, bar_h + 88.0),
+            );
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(
+                    view.recent_docs.is_empty(),
+                    "Clear Recent must empty in-memory recent_docs"
+                );
+            });
+            let persisted = RecentDocuments::load_from_file(&recent_check);
+            assert!(
+                persisted.is_empty(),
+                "Clear Recent must persist empty list to disk"
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multitab_switch_close_and_alt_w_to_empty_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_preview_multitab_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc1 = dir.join("one.pdf");
+        let doc2 = dir.join("two.png");
+        std::fs::write(&doc1, make_pdf_bytes(&["One"], false)).unwrap();
+        make_png_file(&doc2, 80, 60);
+        let recent = dir.join("recent.txt");
+
+        run_headless_window(vec![doc1, doc2], recent, |handle, cx| {
+            let win: AnyWindowHandle = handle.into();
+            draw_win(cx, win);
+
+            let bar_h = renku_menu_bar_height(&HaikuTheme::light());
+            let tab_y = bar_h + 16.0;
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs.len(), 2);
+                assert_eq!(view.active_tab, 0);
+            });
+
+            // Click tab-1 ("two.png")
+            click_win(cx, win, 115.0, tab_y);
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.active_tab, 1, "clicking tab-1 must activate second tab");
+            });
+
+            // Click tab-close-1 ("×" on right side of second tab chip)
+            for probe_x in [164.0_f32, 170.0, 176.0, 182.0, 188.0] {
+                let count = handle.update(cx, |v, _, _| v.tabs.len()).unwrap();
+                if count == 1 {
+                    break;
+                }
+                dispatch_win(cx, win, test_mouse_down(MouseButton::Left, probe_x, tab_y));
+                draw_win(cx, win);
+            }
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs.len(), 1, "clicking tab-close-1 must close second tab");
+                assert_eq!(view.active_tab, 0);
+                assert_eq!(view.tabs[0].tab.title, "one.pdf");
+            });
+
+            // Alt+W closes remaining tab to empty state
+            let alt = gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            dispatch_win(cx, win, test_key("w", None, alt));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(view.tabs.is_empty(), "Alt+W must close last tab to empty state");
+                assert!(!view.sidebar_open);
+                assert!(!view.markup_open);
+                assert!(!view.adjust_open);
+                assert!(!view.search_open);
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keyboard_nav_zoom_scroll_pan_sidebar_thumbnails_outline_and_find_strip() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_preview_nav_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf16 = dir.join("handbook.pdf");
+        let page_texts: Vec<String> = (1..=16)
+            .map(|i| match i {
+                1 | 5 | 14 => format!("Page {i} SharedTerm Chapter"),
+                15 => "Page 15 UniqueNeedlePage15".to_string(),
+                _ => format!("Page {i} Regular Body"),
+            })
+            .collect();
+        let refs: Vec<&str> = page_texts.iter().map(String::as_str).collect();
+        std::fs::write(&pdf16, make_pdf_bytes(&refs, true)).unwrap();
+        let recent = dir.join("recent.txt");
+
+        run_headless_window(vec![pdf16], recent, |handle, cx| {
+            let win: AnyWindowHandle = handle.into();
+            draw_win(cx, win);
+
+            let none_mod = gpui::Modifiers::default();
+            let alt = gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            let shift = gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+
+            // Verify real outline bookmarks extracted (Cover -> 0, Appendix -> 15) & sidebar scrollable
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(view.sidebar_open);
+                assert_eq!(view.tabs[0].tab.page_count(), 16);
+                assert_eq!(view.tabs[0].tab.outline.len(), 2);
+                assert_eq!(view.tabs[0].tab.outline[0].title, "Cover");
+                assert_eq!(view.tabs[0].tab.outline[1].title, "Appendix");
+                assert_eq!(view.tabs[0].tab.outline[1].page_index, 15);
+                assert!(
+                    view.sidebar_scroll.max_offset().y > px(100.0),
+                    "16-page thumbnail sidebar must be vertically scrollable, got max_offset={:?}",
+                    view.sidebar_scroll.max_offset()
+                );
+            });
+
+            // Scroll sidebar thumbnails down and click a page beyond page 12 (thumb-14)
+            let sb_bounds = handle
+                .update(cx, |view, _, _| view.sidebar_scroll.bounds())
+                .unwrap();
+            let sb_cx = f32::from(sb_bounds.origin.x + sb_bounds.size.width * 0.5);
+            let sb_cy = f32::from(sb_bounds.origin.y + sb_bounds.size.height * 0.5);
+            dispatch_win(cx, win, test_scroll(sb_cx, sb_cy, 0.0, -500.0));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(
+                    view.sidebar_scroll.offset().y < px(0.0),
+                    "scrolling sidebar must update sidebar_scroll offset, got {:?}",
+                    view.sidebar_scroll.offset()
+                );
+            });
+            // Scroll to item 14 and click it directly via its layout bounds
+            let _ = handle.update(cx, |view, _, cx| {
+                view.sidebar_scroll.scroll_to_top_of_item(14);
+                cx.notify();
+            });
+            draw_win(cx, win);
+            let item14_click = handle
+                .update(cx, |view, _, _| {
+                    let b = view
+                        .sidebar_scroll
+                        .bounds_for_item(14)
+                        .expect("thumb-14 must be laid out beyond old 12-page cap");
+                    let off = view.sidebar_scroll.offset();
+                    (
+                        f32::from(b.origin.x + off.x + b.size.width * 0.5),
+                        f32::from(b.origin.y + off.y + b.size.height * 0.5),
+                    )
+                })
+                .unwrap();
+            click_win(cx, win, item14_click.0, item14_click.1);
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(
+                    view.tabs[0].tab.current_page, 14,
+                    "clicking thumb-14 must jump to page 15 (index 14)"
+                );
+            });
+
+            // Left / Right keyboard navigation
+            dispatch_win(cx, win, test_key("left", None, none_mod));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.current_page, 13);
+            });
+            dispatch_win(cx, win, test_key("right", None, none_mod));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.current_page, 14);
+            });
+
+            // Zoom in (+/-) + canvas scroll wheel & drag-pan + 0 reset
+            dispatch_win(cx, win, test_key("+", None, none_mod));
+            dispatch_win(cx, win, test_key("+", None, none_mod));
+            dispatch_win(cx, win, test_key("+", None, none_mod));
+            draw_win(cx, win);
+            let canvas_bounds = handle
+                .update(cx, |view, _, _| {
+                    assert!(view.tabs[0].tab.zoom > 1.8);
+                    let max_off = view.canvas_scroll.max_offset();
+                    assert!(
+                        max_off.x > px(10.0) && max_off.y > px(10.0),
+                        "zoomed canvas must overflow in both X and Y, got max_offset={max_off:?}"
+                    );
+                    view.canvas_scroll.bounds()
+                })
+                .unwrap();
+            let cv_cx = f32::from(canvas_bounds.origin.x + canvas_bounds.size.width * 0.5);
+            let cv_cy = f32::from(canvas_bounds.origin.y + canvas_bounds.size.height * 0.5);
+
+            // Scroll wheel pans zoomed canvas
+            dispatch_win(cx, win, test_scroll(cv_cx, cv_cy, -40.0, -80.0));
+            draw_win(cx, win);
+            let off_after_wheel = handle
+                .update(cx, |view, _, _| view.canvas_scroll.offset())
+                .unwrap();
+            assert!(
+                off_after_wheel.y < px(0.0),
+                "scroll wheel must scroll zoomed canvas vertically, got {off_after_wheel:?}"
+            );
+
+            // Drag pan moves zoomed canvas
+            dispatch_win(cx, win, test_mouse_down(MouseButton::Left, cv_cx, cv_cy));
+            dispatch_win(
+                cx,
+                win,
+                test_mouse_move(Some(MouseButton::Left), cv_cx - 60.0, cv_cy - 50.0),
+            );
+            dispatch_win(
+                cx,
+                win,
+                test_mouse_up(MouseButton::Left, cv_cx - 60.0, cv_cy - 50.0),
+            );
+            draw_win(cx, win);
+            let off_after_drag = handle
+                .update(cx, |view, _, _| view.canvas_scroll.offset())
+                .unwrap();
+            assert!(
+                off_after_drag.x < off_after_wheel.x && off_after_drag.y < off_after_wheel.y,
+                "drag pan must shift zoomed canvas offset: before={off_after_wheel:?} after={off_after_drag:?}"
+            );
+
+            // Zoom out (-) and Actual Size (0) resets zoom & scroll offset
+            let z_before = handle.update(cx, |v, _, _| v.tabs[0].tab.zoom).unwrap();
+            dispatch_win(cx, win, test_key("-", None, none_mod));
+            let _ = handle.update(cx, |v, _, _| {
+                assert!(v.tabs[0].tab.zoom < z_before);
+            });
+            dispatch_win(cx, win, test_key("0", None, none_mod));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |v, _, _| {
+                assert!((v.tabs[0].tab.zoom - 1.0).abs() < 1e-4);
+                assert_eq!(v.canvas_scroll.offset(), Point::default());
+            });
+
+            // Alt+R / Alt+L rotate
+            dispatch_win(cx, win, test_key("r", None, alt));
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(v.tabs[0].tab.pages[14].rotation_deg, 90);
+            });
+            dispatch_win(cx, win, test_key("l", None, alt));
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(v.tabs[0].tab.pages[14].rotation_deg, 0);
+            });
+
+            // Switch sidebar to Outline tab via click and click "Appendix" (outline-1) -> jumps to page 15
+            let bar_h = renku_menu_bar_height(&HaikuTheme::light());
+            let sb_tabs_y = bar_h + 20.0;
+            click_win(cx, win, 118.0, sb_tabs_y);
+            draw_win(cx, win);
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(v.sidebar_mode, SidebarMode::Outline);
+            });
+            let outline1_click = handle
+                .update(cx, |v, _, _| {
+                    let b = v
+                        .sidebar_scroll
+                        .bounds_for_item(1)
+                        .expect("outline-1 (Appendix) must be laid out");
+                    let off = v.sidebar_scroll.offset();
+                    (
+                        f32::from(b.origin.x + off.x + b.size.width * 0.5),
+                        f32::from(b.origin.y + off.y + b.size.height * 0.5),
+                    )
+                })
+                .unwrap();
+            click_win(cx, win, outline1_click.0, outline1_click.1);
+            draw_win(cx, win);
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(
+                    v.tabs[0].tab.current_page, 15,
+                    "clicking Appendix outline item must jump to page 16 (index 15)"
+                );
+            });
+
+            // Alt+B sidebar toggle
+            dispatch_win(cx, win, test_key("b", None, alt));
+            let _ = handle.update(cx, |v, _, _| assert!(!v.sidebar_open));
+            dispatch_win(cx, win, test_key("b", None, alt));
+            let _ = handle.update(cx, |v, _, _| assert!(v.sidebar_open));
+
+            // Alt+F Find strip -> type SharedTerm -> Enter / Shift+Enter -> Escape
+            dispatch_win(cx, win, test_key("f", None, alt));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |v, _, _| assert!(v.search_open));
+            for ch in "SharedTerm".chars() {
+                let s = ch.to_string();
+                dispatch_win(cx, win, test_key(&s.to_ascii_lowercase(), Some(&s), none_mod));
+            }
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(v.search_query, "SharedTerm");
+                assert_eq!(v.tabs[0].tab.search_pages(&v.search_query), vec![0, 4, 13]);
+            });
+            // Enter steps forward through matches: 0 -> 4 -> 13
+            dispatch_win(cx, win, test_key("enter", None, none_mod));
+            let _ = handle.update(cx, |v, _, _| assert_eq!(v.tabs[0].tab.current_page, 4));
+            dispatch_win(cx, win, test_key("enter", None, none_mod));
+            let _ = handle.update(cx, |v, _, _| assert_eq!(v.tabs[0].tab.current_page, 13));
+            // Shift+Enter steps backward to match 4
+            dispatch_win(cx, win, test_key("enter", None, shift));
+            let _ = handle.update(cx, |v, _, _| assert_eq!(v.tabs[0].tab.current_page, 4));
+            // Escape closes Find strip and clears query
+            dispatch_win(cx, win, test_key("escape", None, none_mod));
+            let _ = handle.update(cx, |v, _, _| {
+                assert!(!v.search_open);
+                assert!(v.search_query.is_empty());
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markup_tools_distinct_overlays_undo_button_and_keyboard_undo_redo() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_preview_markup_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("markup.pdf");
+        std::fs::write(&pdf, make_pdf_bytes(&["Markup Page"], false)).unwrap();
+        let recent = dir.join("recent.txt");
+
+        run_headless_window(vec![pdf], recent, |handle, cx| {
+            let win: AnyWindowHandle = handle.into();
+            draw_win(cx, win);
+
+            // Toggle Markup Toolbar on
+            let _ = handle.update(cx, |view, window, cx| {
+                view.execute_cmd(PreviewCmd::ToggleMarkup, window, cx);
+                assert!(view.markup_open);
+                assert!(!view.tabs[0].tab.can_undo());
+            });
+            draw_win(cx, win);
+
+            // Clicking disabled btn-markup-undo when !can_undo is a safe no-op (no toast)
+            let bar_h = renku_menu_bar_height(&HaikuTheme::light());
+            let markup_y = bar_h + 19.0;
+            let undo_btn_x = 1080.0 - 12.0 - 24.0 - 8.0 - 22.0;
+            click_win(cx, win, undo_btn_x, markup_y);
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(view.toast.is_none());
+            });
+
+            // Select "Underline" tool (2nd button in markup toolbar) and a color swatch via real clicks
+            click_win(cx, win, 96.0, markup_y);
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(
+                    view.active_tool,
+                    AnnotationKind::Underline,
+                    "clicking Underline tool button must activate Underline tool"
+                );
+            });
+            // Click swatch-1 (red 0xFF6B6B): swatches sit left of Undo button (5 swatches, 16px each, 8px gap)
+            for probe_x in [900.0_f32, 916.0, 924.0, 932.0, 940.0, 948.0] {
+                if handle.update(cx, |v, _, _| v.active_color == 0xFF6B6B).unwrap() {
+                    break;
+                }
+                click_win(cx, win, probe_x, markup_y);
+                draw_win(cx, win);
+            }
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(
+                    view.active_color, 0xFF6B6B,
+                    "clicking red swatch must select 0xFF6B6B"
+                );
+            });
+
+            let page_center = handle
+                .update(cx, |view, _, _| {
+                    let b = *view
+                        .page_bounds
+                        .borrow()
+                        .get(&0)
+                        .expect("page-slot-0 bounds must be recorded");
+                    (
+                        f32::from(b.origin.x + b.size.width * 0.5),
+                        f32::from(b.origin.y + b.size.height * 0.5),
+                    )
+                })
+                .unwrap();
+
+            // Click page-slot-0 to place Underline annotation with selected swatch color
+            dispatch_win(
+                cx,
+                win,
+                test_mouse_down(MouseButton::Left, page_center.0, page_center.1),
+            );
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.annotations.len(), 1);
+                assert_eq!(view.tabs[0].tab.annotations[0].kind, AnnotationKind::Underline);
+                assert_eq!(view.tabs[0].tab.annotations[0].color_rgb, 0xFF6B6B);
+                assert!(view.tabs[0].tab.can_undo());
+            });
+
+            // Place every distinct toolbar annotation kind and draw to verify all overlays render cleanly
+            for &tool in &AnnotationKind::TOOLBAR {
+                let _ = handle.update(cx, |view, _, cx| {
+                    view.active_tool = tool;
+                    cx.notify();
+                });
+                dispatch_win(
+                    cx,
+                    win,
+                    test_mouse_down(MouseButton::Left, page_center.0, page_center.1),
+                );
+                draw_win(cx, win);
+            }
+            let expected_count = 1 + AnnotationKind::TOOLBAR.len();
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.annotations.len(), expected_count);
+            });
+
+            // Click enabled btn-markup-undo -> dispatches PreviewCmd::Undo
+            click_win(cx, win, undo_btn_x, markup_y);
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(
+                    view.tabs[0].tab.annotations.len(),
+                    expected_count - 1,
+                    "btn-markup-undo must undo last annotation via PreviewCmd::Undo"
+                );
+                assert!(
+                    view.toast
+                        .as_ref()
+                        .is_some_and(|(m, _)| m == "Undid last action"),
+                    "btn-markup-undo must emit standard Undo toast, got {:?}",
+                    view.toast
+                );
+            });
+
+            // Shift+Alt+Z redoes, Alt+Z undoes
+            let alt = gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            let shift_alt = gpui::Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            };
+            dispatch_win(cx, win, test_key("z", None, shift_alt));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.annotations.len(), expected_count);
+            });
+            dispatch_win(cx, win, test_key("z", None, alt));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.annotations.len(), expected_count - 1);
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adjust_color_flip_and_multipage_reorder_delete_undo_redo() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_preview_edit_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("three.pdf");
+        std::fs::write(&pdf, make_pdf_bytes(&["P1", "P2", "P3"], false)).unwrap();
+        let recent = dir.join("recent.txt");
+
+        run_headless_window(vec![pdf], recent, |handle, cx| {
+            let win: AnyWindowHandle = handle.into();
+            draw_win(cx, win);
+
+            let alt = gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+            let shift_alt = gpui::Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            };
+
+            // 1. Open Adjust Color strip, click real +/- controls for exposure, contrast, saturation, then click Reset + Undo/Redo
+            let _ = handle.update(cx, |view, window, cx| {
+                view.execute_cmd(PreviewCmd::ToggleAdjust, window, cx);
+                assert!(view.adjust_open);
+            });
+            draw_win(cx, win);
+
+            let bar_h = renku_menu_bar_height(&HaikuTheme::light());
+            let adjust_y = bar_h + 19.0;
+            // Click the `-` button of Exposure, Contrast, and Saturation, then `+` once on Exposure
+            let mut probe_x = 55_i32;
+            let mut hit_exp = false;
+            let mut hit_con = false;
+            while probe_x <= 480 {
+                let before = handle.update(cx, |v, _, _| v.tabs[0].tab.adjustments).unwrap();
+                click_win(cx, win, probe_x as f32, adjust_y);
+                draw_win(cx, win);
+                let after = handle.update(cx, |v, _, _| v.tabs[0].tab.adjustments).unwrap();
+                if !hit_exp && (after.exposure - before.exposure).abs() > 0.05 {
+                    hit_exp = true;
+                    probe_x += 90; // skip past Exposure '+' button
+                    continue;
+                }
+                if !hit_con && (after.contrast - before.contrast).abs() > 0.05 {
+                    hit_con = true;
+                    probe_x += 90; // skip past Contrast '+' button
+                    continue;
+                }
+                if (after.saturation - before.saturation).abs() > 0.05 {
+                    break;
+                }
+                probe_x += 8;
+            }
+            let adj_before_reset = handle
+                .update(cx, |view, _, _| {
+                    let a = view.tabs[0].tab.adjustments;
+                    assert!(
+                        a.exposure.abs() > 0.05
+                            && a.contrast.abs() > 0.05
+                            && a.saturation.abs() > 0.05,
+                        "clicking Adjust Color +/- controls must update all 3 channels, got {a:?}"
+                    );
+                    a
+                })
+                .unwrap();
+
+            // Click Reset button in Adjust Color strip (right side, just left of "×")
+            click_win(cx, win, 1080.0 - 12.0 - 24.0 - 6.0 - 24.0, adjust_y);
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                let a = view.tabs[0].tab.adjustments;
+                assert!(
+                    a.exposure.abs() < 1e-4 && a.contrast.abs() < 1e-4 && a.saturation.abs() < 1e-4,
+                    "clicking Reset must zero exposure/contrast/saturation, got {a:?}"
+                );
+            });
+            // Alt+Z undoes Reset; Shift+Alt+Z redoes Reset
+            dispatch_win(cx, win, test_key("z", None, alt));
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.adjustments, adj_before_reset);
+            });
+            dispatch_win(cx, win, test_key("z", None, shift_alt));
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(view.tabs[0].tab.adjustments.saturation.abs() < 1e-4);
+            });
+
+            // 2. Flip Horizontal / Vertical + Undo / Redo round-trip
+            let _ = handle.update(cx, |view, window, cx| {
+                view.execute_cmd(PreviewCmd::FlipHorizontal, window, cx);
+                view.execute_cmd(PreviewCmd::FlipVertical, window, cx);
+                assert!(view.tabs[0].tab.adjustments.flip_h);
+                assert!(view.tabs[0].tab.adjustments.flip_v);
+            });
+            dispatch_win(cx, win, test_key("z", None, alt));
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(view.tabs[0].tab.adjustments.flip_h);
+                assert!(!view.tabs[0].tab.adjustments.flip_v);
+            });
+            dispatch_win(cx, win, test_key("z", None, alt));
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(!view.tabs[0].tab.adjustments.flip_h);
+            });
+            dispatch_win(cx, win, test_key("z", None, shift_alt));
+            dispatch_win(cx, win, test_key("z", None, shift_alt));
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(view.tabs[0].tab.adjustments.flip_h);
+                assert!(view.tabs[0].tab.adjustments.flip_v);
+            });
+
+            // 3. Multi-page Move Page Down / Up & Delete Page + Undo / Redo
+            let _ = handle.update(cx, |view, window, cx| {
+                assert_eq!(view.tabs[0].tab.current_page, 0);
+                view.execute_cmd(PreviewCmd::MovePageDown, window, cx);
+                assert_eq!(view.tabs[0].tab.current_page, 1);
+                assert_eq!(view.tabs[0].tab.pages[1].source_index, 0);
+                view.execute_cmd(PreviewCmd::MovePageUp, window, cx);
+                assert_eq!(view.tabs[0].tab.current_page, 0);
+                assert_eq!(view.tabs[0].tab.pages[0].source_index, 0);
+            });
+            dispatch_win(cx, win, test_key("z", None, alt));
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.current_page, 1);
+                assert_eq!(view.tabs[0].tab.pages[1].source_index, 0);
+            });
+            dispatch_win(cx, win, test_key("z", None, shift_alt));
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.current_page, 0);
+                assert_eq!(view.tabs[0].tab.pages[0].source_index, 0);
+            });
+
+            let _ = handle.update(cx, |view, window, cx| {
+                view.execute_cmd(PreviewCmd::DeletePage, window, cx);
+                assert_eq!(view.tabs[0].tab.page_count(), 2);
+            });
+            dispatch_win(cx, win, test_key("z", None, alt));
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.page_count(), 3);
+            });
+            dispatch_win(cx, win, test_key("z", None, shift_alt));
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.tabs[0].tab.page_count(), 2);
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
