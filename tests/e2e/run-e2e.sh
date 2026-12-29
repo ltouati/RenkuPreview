@@ -6,7 +6,7 @@
 
 set -euo pipefail
 
-FIX="/tmp/preview_e2e"
+FIX="/boot/system/cache/tmp/preview_e2e"
 RECENT="/boot/home/config/settings/RenkuPreview/recent_documents.txt"
 SIG="application/x-vnd.RenkuOS-Preview"
 rm -rf "$FIX" && mkdir -p "$FIX"
@@ -65,9 +65,24 @@ case_multitab_and_recent_docs() {
     < /dev/null > /tmp/preview_multitab.log 2>&1 &
   PID=$!
   e2e_wait_proc "apps/Preview" 15
-  sleep 3
-  TITLE="$(hey -o "$SIG" get Title of Window 0 2>/dev/null | tr -d '\r\n' || true)"
+  TITLE=""
+  for _ in $(seq 1 20); do
+    TITLE="$(hey -o "$SIG" get Title of Window 0 2>/dev/null | tr -d '\r\n' || true)"
+    if [ -z "$TITLE" ]; then
+      TITLE="$(hey "$SIG" get Title of Window 0 2>/dev/null | grep -i '"result"' || true)"
+    fi
+    if [ -n "$TITLE" ]; then
+      break
+    fi
+    sleep 1
+  done
   echo "Multi-tab window title: $TITLE"
+  if [ -z "$TITLE" ]; then
+    echo "--- Preview log ---"
+    cat /tmp/preview_multitab.log || true
+    echo "--- hey output ---"
+    hey "$SIG" get Title of Window 0 2>&1 || true
+  fi
   echo "$TITLE" | grep -qE "multi\.pdf|out\.webp|Preview"
   e2e_screenshot preview_multitab_light
   kill -0 "$PID"
