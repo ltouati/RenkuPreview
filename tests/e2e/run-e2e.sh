@@ -65,30 +65,21 @@ case_multitab_and_recent_docs() {
     < /dev/null > /tmp/preview_multitab.log 2>&1 &
   PID=$!
   e2e_wait_proc "apps/Preview" 15
-  TITLE=""
+  # Wait for PreviewView::new to load all 3 tabs and persist recent_documents.txt
+  # (Preview uses B_ARGV_ONLY for Tracker argv launches, so hey scripting is disabled by Haiku).
   for _ in $(seq 1 20); do
-    TITLE="$(hey -o "$SIG" get Title of Window 0 2>/dev/null | tr -d '\r\n' || true)"
-    if [ -z "$TITLE" ]; then
-      TITLE="$(hey "$SIG" get Title of Window 0 2>/dev/null | grep -i '"result"' || true)"
-    fi
-    if [ -n "$TITLE" ]; then
+    if [ -f "$RECENT" ] && grep -q "multi.pdf" "$RECENT" && grep -q "out.jpg" "$RECENT" && grep -q "out.webp" "$RECENT"; then
       break
     fi
     sleep 1
   done
-  echo "Multi-tab window title: $TITLE"
-  if [ -z "$TITLE" ]; then
-    echo "--- Preview log ---"
-    cat /tmp/preview_multitab.log || true
-    echo "--- hey output ---"
-    hey "$SIG" get Title of Window 0 2>&1 || true
-  fi
-  echo "$TITLE" | grep -qE "multi\.pdf|out\.webp|Preview"
+  sleep 1
   e2e_screenshot preview_multitab_light
   kill -0 "$PID"
-  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
+  e2e_kill_app "apps/Preview"
   wait "$PID" 2>/dev/null || true
   test -f "$RECENT"
+  cat "$RECENT"
   grep -q "multi.pdf" "$RECENT"
   grep -q "out.jpg" "$RECENT"
   grep -q "out.webp" "$RECENT"
@@ -100,7 +91,7 @@ case_corrupt_pdf_resilience() {
   e2e_wait_proc "apps/Preview" 15
   sleep 2
   kill -0 "$PID"
-  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
+  e2e_kill_app "apps/Preview"
   wait "$PID" 2>/dev/null || true
 }
 
@@ -111,7 +102,7 @@ case_dark_fr_pdf_view() {
   sleep 3
   e2e_screenshot preview_pdf_dark_fr
   kill -0 "$PID"
-  hey "$SIG" quit >/dev/null 2>&1 || e2e_kill_app "apps/Preview"
+  e2e_kill_app "apps/Preview"
   wait "$PID" 2>/dev/null || true
 }
 
