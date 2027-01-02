@@ -2215,7 +2215,7 @@ impl Render for PreviewView {
                         .child(div().w(px(1.0)).h(px(sep_h)).bg(rgb(pal.border)))
                         .child(self.toolbar_cmd_btn(
                             "tb-prev-page",
-                            "◀",
+                            "<",
                             false,
                             caps.can_prev_page,
                             PreviewCmd::PrevPage,
@@ -2232,7 +2232,7 @@ impl Render for PreviewView {
                         )
                         .child(self.toolbar_cmd_btn(
                             "tb-next-page",
-                            "▶",
+                            ">",
                             false,
                             caps.can_next_page,
                             PreviewCmd::NextPage,
