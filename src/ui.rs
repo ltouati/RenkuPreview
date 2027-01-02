@@ -7,14 +7,14 @@ use gpui::{
     AnyElement, AnyWindowHandle, Bounds, Context, FocusHandle, Focusable, InteractiveElement,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollHandle, SharedString,
-    StatefulInteractiveElement, Styled, StyledImage, Window, canvas, div, img, px, rgb, rgba,
+    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window, canvas, div, img,
+    px, rgb, rgba,
 };
 use gpui_renku::RenkuPlatform;
-use renku_kit::HaikuTheme;
 use renku_kit::animation::{Animated, Edge, Motion, RenkuAnimateExt, Transition, ms};
 use renku_kit::{
-    MenuBarState, MenuItem, TopMenu, renku_menu_bar_backdrop, renku_menu_bar_height,
-    renku_menu_bar_with_submenus,
+    B_DARKEN_1_TINT, CaretBlinkState, HaikuTheme, MenuBarState, MenuItem, TopMenu,
+    renku_menu_bar_backdrop, renku_menu_bar_height, renku_menu_bar_with_submenus, tint_color,
 };
 use renku_preview::document::{DocumentTab, ExportFormat, PageSlot, SidebarMode, ViewMode};
 use renku_preview::i18n::Catalog;
@@ -22,7 +22,7 @@ use renku_preview::markup::{
     Annotation, AnnotationKind, source_to_view_rect, view_to_source_rect,
 };
 use renku_preview::open_dialog::{
-    merge_open_paths, should_auto_open_file_dialog, show_native_open_dialog,
+    merge_open_paths, should_auto_open_file_dialog, show_native_open_dialog_with_title,
     show_native_save_dialog,
 };
 use renku_preview::recent::RecentDocuments;
@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const SIDEBAR_WIDTH: f32 = 210.0;
+const TOAST_DURATION: Duration = Duration::from_secs(4);
 const MAX_MAIN_IMAGE_CACHE: usize = 8;
 const MAX_PDF_PAGES: usize = 2_000;
 const MAX_OPEN_TABS: usize = 16;
@@ -49,6 +50,70 @@ const THUMB_WINDOW_BEFORE: usize = 12;
 const THUMB_WINDOW_AFTER: usize = 16;
 const MAX_THUMB_CACHE: usize = 100;
 const MAX_DISPLAY_DIM: f32 = 2400.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PreviewLayoutMetrics {
+    ui_scale: f32,
+    tab_bar_h: f32,
+    toolbar_h: f32,
+    markup_bar_h: f32,
+    adjust_bar_h: f32,
+    search_bar_h: f32,
+    status_bar_h: f32,
+    sidebar_w: f32,
+    thumb_w: f32,
+    thumb_h: f32,
+    search_input_w: f32,
+    color_value_w: f32,
+    zoom_value_w: f32,
+    caret_h: f32,
+    swatch_sz: f32,
+    empty_card_w: f32,
+    pad_x: f32,
+    pad_y: f32,
+    gap_sm: f32,
+    gap_md: f32,
+}
+
+impl PreviewLayoutMetrics {
+    fn for_theme(theme: &HaikuTheme) -> Self {
+        let s = (theme.plain_font_size / 12.0).clamp(1.0, 2.0);
+        Self {
+            ui_scale: s,
+            tab_bar_h: (32.0 * s).round(),
+            toolbar_h: (36.0 * s).round(),
+            markup_bar_h: (38.0 * s).round(),
+            adjust_bar_h: (38.0 * s).round(),
+            search_bar_h: (36.0 * s).round(),
+            status_bar_h: (26.0 * s).round(),
+            sidebar_w: (SIDEBAR_WIDTH * s).round(),
+            thumb_w: (110.0 * s).round(),
+            thumb_h: (130.0 * s).round(),
+            search_input_w: (240.0 * s).round(),
+            color_value_w: (36.0 * s).round(),
+            zoom_value_w: (44.0 * s).round(),
+            caret_h: (14.0 * s).round(),
+            swatch_sz: (16.0 * s).round(),
+            empty_card_w: (420.0 * s).round(),
+            pad_x: (8.0 * s).round(),
+            pad_y: (3.0 * s).round(),
+            gap_sm: (4.0 * s).round(),
+            gap_md: (8.0 * s).round(),
+        }
+    }
+}
+
+/// Adaptive polling interval for window-level drag-and-drop (`B_SIMPLE_DATA`)
+/// fallback. `B_REFS_RECEIVED` (Tracker / `open`) is delivered event-driven at
+/// 0 Hz via `Application::on_open_urls`; this coarse fallback backs off to
+/// 2000 ms (0.5 Hz) when idle instead of spinning at 80 ms (12.5 Hz).
+fn next_incoming_poll_delay(idle_polls: u32) -> Duration {
+    match idle_polls {
+        0..=3 => Duration::from_millis(250),
+        4..=7 => Duration::from_millis(500),
+        _ => Duration::from_millis(2000),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviewCmd {
@@ -137,6 +202,7 @@ pub struct PreviewView {
     search_open: bool,
     search_query: String,
     search_cursor: usize,
+    search_caret: CaretBlinkState,
     active_tool: AnnotationKind,
     active_color: u32,
     page_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
@@ -149,6 +215,10 @@ pub struct PreviewView {
     print_settings: Option<Vec<u8>>,
     print_cancel: Arc<AtomicBool>,
     toast: Option<(String, Instant)>,
+    toast_seq: u64,
+    toast_timer: Option<Task<()>>,
+    _incoming_watcher_task: Option<Task<()>>,
+    _activation_sub: Option<Subscription>,
 }
 
 impl Drop for PreviewView {
@@ -206,7 +276,7 @@ impl PreviewView {
         let mut recorded_any = false;
         let mut failed_names = Vec::new();
         for path in initial_files.into_iter().take(MAX_OPEN_TABS) {
-            if let Some(rt) = Self::open_file_tab(next_tab_id, path.clone()) {
+            if let Some(rt) = Self::open_file_tab(next_tab_id, path.clone(), &catalog) {
                 recent_docs.record(path);
                 recorded_any = true;
                 tabs.push(rt);
@@ -252,6 +322,7 @@ impl PreviewView {
             search_open: false,
             search_query: String::new(),
             search_cursor: 0,
+            search_caret: CaretBlinkState::new(),
             active_tool: AnnotationKind::Highlight,
             active_color: 0xFFE066,
             page_bounds: Rc::new(RefCell::new(HashMap::new())),
@@ -264,11 +335,21 @@ impl PreviewView {
             print_settings: None,
             print_cancel: Arc::new(AtomicBool::new(false)),
             toast: None,
+            toast_seq: 0,
+            toast_timer: None,
+            _incoming_watcher_task: None,
+            _activation_sub: None,
         };
         if !failed_names.is_empty() {
             let prefix = view.tr("Failed to open");
-            view.set_toast(format!("{prefix}: {}", failed_names.join(", ")));
+            view.set_toast(format!("{prefix}: {}", failed_names.join(", ")), cx);
         }
+        view._activation_sub = Some(cx.observe_window_activation(window, |view, _window, cx| {
+            let paths = view.poll_incoming_paths();
+            if !paths.is_empty() {
+                view.open_incoming_paths(paths, cx);
+            }
+        }));
         view.start_incoming_file_watcher(cx);
         if view.tabs.is_empty() && !had_initial_files {
             // Wait briefly for the main window to activate AND for any Tracker
@@ -300,7 +381,7 @@ impl PreviewView {
         paths
     }
 
-    fn open_incoming_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) -> usize {
+    pub fn open_incoming_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) -> usize {
         let merged = merge_open_paths(Vec::new(), paths);
         if merged.is_empty() {
             return 0;
@@ -308,7 +389,7 @@ impl PreviewView {
         let mut opened = 0usize;
         let mut failed = 0usize;
         for path in merged {
-            if self.open_or_focus_path(path) {
+            if self.open_or_focus_path(path, cx) {
                 opened += 1;
             } else {
                 failed += 1;
@@ -320,36 +401,48 @@ impl PreviewView {
             self.ensure_active_rendered();
         }
         if failed > 0 {
-            self.set_toast(format!(
-                "Could not open {failed} file(s) — select a valid PDF or image"
-            ));
+            let count = failed.to_string();
+            let msg = self.tr_fmt(
+                "Could not open {count} file(s) — select a valid PDF or image",
+                &[("{count}", &count)],
+            );
+            self.set_toast(msg, cx);
         }
         cx.notify();
         opened
     }
 
-    fn start_incoming_file_watcher(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    fn start_incoming_file_watcher(&mut self, cx: &mut Context<Self>) {
+        self._incoming_watcher_task = Some(cx.spawn(async move |this, cx| {
+            let mut idle_polls: u32 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(80))
+                    .timer(next_incoming_poll_delay(idle_polls))
                     .await;
-                let alive = this.update(cx, |view, cx| {
+                let outcome = this.update(cx, |view, cx| {
                     let paths = view.poll_incoming_paths();
                     if !paths.is_empty() {
                         view.open_incoming_paths(paths, cx);
+                        true
+                    } else {
+                        false
                     }
                 });
-                if alive.is_err() {
-                    break;
+                match outcome {
+                    Ok(true) => idle_polls = 0,
+                    Ok(false) => idle_polls = idle_polls.saturating_add(1),
+                    Err(_) => break,
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     fn tr(&self, key: &str) -> String {
         self.catalog.tr(key).to_string()
+    }
+
+    fn tr_fmt(&self, key: &str, pairs: &[(&str, &str)]) -> String {
+        self.catalog.tr_fmt(key, pairs)
     }
 
     fn sync_sidebar_for_active_tab(&mut self) {
@@ -377,6 +470,7 @@ impl PreviewView {
         if delay.is_zero() {
             self.dialog_open = true;
         }
+        let open_title = self.tr("Open PDF or Image");
         cx.spawn(async move |this, cx| {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
@@ -405,7 +499,7 @@ impl PreviewView {
             }
             let result = cx
                 .background_executor()
-                .spawn(async { show_native_open_dialog() })
+                .spawn(async move { show_native_open_dialog_with_title(&open_title) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 view.dialog_open = false;
@@ -414,7 +508,7 @@ impl PreviewView {
                         let mut opened = 0usize;
                         let mut failed = 0usize;
                         for path in paths {
-                            if view.open_or_focus_path(path) {
+                            if view.open_or_focus_path(path, cx) {
                                 opened += 1;
                             } else {
                                 failed += 1;
@@ -426,12 +520,18 @@ impl PreviewView {
                             view.ensure_active_rendered();
                         }
                         if failed > 0 {
-                            view.set_toast(format!(
-                                "Could not open {failed} file(s) — select a valid PDF or image"
-                            ));
+                            let count = failed.to_string();
+                            let msg = view.tr_fmt(
+                                "Could not open {count} file(s) — select a valid PDF or image",
+                                &[("{count}", &count)],
+                            );
+                            view.set_toast(msg, cx);
                         }
                     }
-                    Err(e) => view.set_toast(e),
+                    Err(e) => {
+                        let msg = view.tr(&e);
+                        view.set_toast(msg, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -439,7 +539,7 @@ impl PreviewView {
         .detach();
     }
 
-    fn open_or_focus_path(&mut self, path: PathBuf) -> bool {
+    fn open_or_focus_path(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
         let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if let Some(idx) = self.tabs.iter().position(|rt| {
             rt.tab
@@ -453,13 +553,16 @@ impl PreviewView {
             return true;
         }
         if self.tabs.len() >= MAX_OPEN_TABS {
-            self.set_toast(format!(
-                "Maximum of {MAX_OPEN_TABS} open tabs reached — close a tab first"
-            ));
+            let max = MAX_OPEN_TABS.to_string();
+            let msg = self.tr_fmt(
+                "Maximum of {max} open tabs reached — close a tab first",
+                &[("{max}", &max)],
+            );
+            self.set_toast(msg, cx);
             return false;
         }
         let id = self.next_tab_id;
-        if let Some(rt) = Self::open_file_tab(id, path) {
+        if let Some(rt) = Self::open_file_tab(id, path, &self.catalog) {
             self.recent_docs.record(canonical);
             self.tabs.push(rt);
             self.next_tab_id += 1;
@@ -470,11 +573,11 @@ impl PreviewView {
         }
     }
 
-    fn open_recent_index(&mut self, recent_idx: usize, window: &mut Window) {
+    fn open_recent_index(&mut self, recent_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.recent_docs.entries().get(recent_idx).cloned() else {
             return;
         };
-        if self.open_or_focus_path(path.clone()) {
+        if self.open_or_focus_path(path.clone(), cx) {
             self.save_recent_docs();
             self.cancel_rotation_anim(window);
             self.reset_canvas_scroll();
@@ -487,16 +590,20 @@ impl PreviewView {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            self.set_toast(format!("Could not open {name} — removed from recent documents"));
+            let msg = self.tr_fmt(
+                "Could not open {name} — removed from recent documents",
+                &[("{name}", &name)],
+            );
+            self.set_toast(msg, cx);
         }
     }
 
-    fn open_file_tab(id: u64, path: PathBuf) -> Option<TabRuntime> {
+    fn open_file_tab(id: u64, path: PathBuf, catalog: &Catalog) -> Option<TabRuntime> {
         let bytes = read_regular_bounded(&path, MAX_FILE_BYTES).ok()?;
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Document".into());
+            .unwrap_or_else(|| catalog.tr("Document").to_string());
 
         if bytes.starts_with(b"%PDF-") {
             let arc = Arc::new(bytes);
@@ -513,10 +620,11 @@ impl PreviewView {
                     } else {
                         format!("{extracted} {title} page {}", i + 1)
                     };
+                    let page_num = (i + 1).to_string();
                     PageSlot {
                         source_index: i,
                         rotation_deg: 0,
-                        label: format!("Page {}", i + 1),
+                        label: catalog.tr_fmt("Page {page}", &[("{page}", &page_num)]),
                         searchable_text,
                     }
                 })
@@ -538,7 +646,7 @@ impl PreviewView {
             let pages = vec![PageSlot {
                 source_index: 0,
                 rotation_deg: 0,
-                label: "Image".into(),
+                label: catalog.tr("Image").to_string(),
                 searchable_text: title.clone(),
             }];
             let tab = DocumentTab::new(id, title, Some(path), false, pages);
@@ -574,6 +682,7 @@ impl PreviewView {
             self.adjust_open = false;
             self.search_open = false;
             self.search_query.clear();
+            self.search_caret.disarm();
             self.sidebar_open = false;
             self.sidebar_user_override = false;
         } else {
@@ -745,8 +854,20 @@ impl PreviewView {
         self.ensure_active_rendered();
     }
 
-    fn set_toast(&mut self, msg: impl Into<String>) {
+    fn set_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
         self.toast = Some((msg.into(), Instant::now()));
+        self.toast_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TOAST_DURATION).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.toast_seq == seq {
+                    view.toast = None;
+                    view.toast_timer = None;
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn export_current_page(&mut self, format: ExportFormat, cx: &mut Context<Self>) {
@@ -768,7 +889,7 @@ impl PreviewView {
             rt.tab.current_page + 1,
             format.extension()
         );
-        let dialog_title = format!("Export as {}", format.label());
+        let dialog_title = self.tr_fmt("Export as {format}", &[("{format}", format.label())]);
         let raster = if let Some(existing) = rt.raster_pages.get(&src_idx) {
             Some(existing.clone())
         } else if let Some(ref pdf) = rt.pdf_bytes {
@@ -777,7 +898,8 @@ impl PreviewView {
             None
         };
         let Some(rp) = raster else {
-            self.set_toast("No page raster available to export");
+            let msg = self.tr("Could not prepare this page for export");
+            self.set_toast(msg, cx);
             return;
         };
         self.dialog_open = true;
@@ -797,11 +919,21 @@ impl PreviewView {
                         &annotations,
                         rot,
                     ) {
-                        Ok(()) => view.set_toast(format!("Exported to {}", out.display())),
-                        Err(e) => view.set_toast(format!("Export failed: {e}")),
+                        Ok(()) => {
+                            let path_str = out.display().to_string();
+                            let msg = view.tr_fmt("Exported to {path}", &[("{path}", &path_str)]);
+                            view.set_toast(msg, cx);
+                        }
+                        Err(e) => {
+                            let msg = view.tr_fmt("Export failed: {error}", &[("{error}", &e)]);
+                            view.set_toast(msg, cx);
+                        }
                     },
                     Ok(None) => {}
-                    Err(e) => view.set_toast(e),
+                    Err(e) => {
+                        let msg = view.tr(&e);
+                        view.set_toast(msg, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -829,10 +961,14 @@ impl PreviewView {
                 match result {
                     Ok(Some(bytes)) => {
                         view.print_settings = Some(bytes);
-                        view.set_toast("Page setup updated");
+                        let msg = view.tr("Page setup updated");
+                        view.set_toast(msg, cx);
                     }
                     Ok(None) => {}
-                    Err(e) => view.set_toast(e),
+                    Err(e) => {
+                        let msg = view.tr(&e);
+                        view.set_toast(msg, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -848,7 +984,8 @@ impl PreviewView {
             return;
         };
         if rt.tab.pages.is_empty() {
-            self.set_toast("No pages to print");
+            let msg = self.tr("No pages to print");
+            self.set_toast(msg, cx);
             return;
         }
         let title = rt.tab.title.clone();
@@ -869,6 +1006,7 @@ impl PreviewView {
         let prev_settings = self.print_settings.clone();
         let cancel_flag = Arc::clone(&self.print_cancel);
         cancel_flag.store(false, Ordering::Release);
+        let catalog_bg = self.catalog.clone();
 
         self.dialog_open = true;
         cx.spawn(async move |this, cx| {
@@ -885,11 +1023,11 @@ impl PreviewView {
                         return Ok(None);
                     }
                     let parsed_pdf = match pdf_bytes {
-                        Some(ref bytes) => {
-                            Some(parse_pdf(Arc::clone(bytes)).ok_or_else(|| {
-                                "Failed to parse PDF document for printing".to_string()
-                            })?)
-                        }
+                        Some(ref bytes) => Some(parse_pdf(Arc::clone(bytes)).ok_or_else(|| {
+                            catalog_bg
+                                .tr("Could not read this PDF for printing")
+                                .to_string()
+                        })?),
                         None => None,
                     };
 
@@ -916,7 +1054,11 @@ impl PreviewView {
                             raster_pages.get(&src_idx).cloned()
                         };
                         let Some(rp) = raw_raster else {
-                            return Err(format!("Failed to render page {page_num} for printing"));
+                            let page_str = page_num.to_string();
+                            return Err(catalog_bg.tr_fmt(
+                                "Could not prepare page {page} for printing",
+                                &[("{page}", &page_str)],
+                            ));
                         };
                         let print_page =
                             rp.to_print_rgba(&adjustments, src_idx, &annotations, rot_deg);
@@ -929,7 +1071,7 @@ impl PreviewView {
                     }
 
                     if spooled == 0 {
-                        return Err("No pages in selected range".into());
+                        return Err(catalog_bg.tr("No pages in selected range").to_string());
                     }
                     if cancel_flag.load(Ordering::Acquire) {
                         return Ok(None);
@@ -946,13 +1088,19 @@ impl PreviewView {
                         if !updated.is_empty() {
                             view.print_settings = Some(updated);
                         }
-                        view.set_toast(format!(
-                            "Sent {count} {} to printer",
-                            if count == 1 { "page" } else { "pages" }
-                        ));
+                        let msg = if count == 1 {
+                            view.tr("Sent 1 page to printer")
+                        } else {
+                            let c = count.to_string();
+                            view.tr_fmt("Sent {count} pages to printer", &[("{count}", &c)])
+                        };
+                        view.set_toast(msg, cx);
                     }
                     Ok(None) => {}
-                    Err(e) => view.set_toast(e),
+                    Err(e) => {
+                        let msg = view.tr(&e);
+                        view.set_toast(msg, cx);
+                    }
                 }
                 cx.notify();
             });
@@ -960,8 +1108,15 @@ impl PreviewView {
         .detach();
     }
 
-    fn place_markup_at(&mut self, slot_idx: usize, norm_x: f32, norm_y: f32) {
+    fn place_markup_at(
+        &mut self,
+        slot_idx: usize,
+        norm_x: f32,
+        norm_y: f32,
+        cx: &mut Context<Self>,
+    ) {
         let tool = self.active_tool;
+        let tool_label = self.tr(tool.label());
         let color = self.active_color;
         let (w, h) = match tool {
             AnnotationKind::StickyNote => (0.26_f32, 0.11_f32),
@@ -993,11 +1148,12 @@ impl PreviewView {
                 w: sw,
                 h: sh,
                 color_rgb: color,
-                text: tool.label().to_string(),
+                text: tool_label.clone(),
             });
         }
         self.invalidate_active_renders();
-        self.set_toast(format!("Added {} markup", tool.label()));
+        let msg = self.tr_fmt("Added {tool} markup", &[("{tool}", &tool_label)]);
+        self.set_toast(msg, cx);
     }
 
     fn jump_search_match(&mut self, delta: isize) {
@@ -1061,11 +1217,12 @@ impl PreviewView {
         self.open_submenu = None;
         match cmd {
             PreviewCmd::Open => self.open_file_dialog(cx),
-            PreviewCmd::OpenRecent(idx) => self.open_recent_index(idx, window),
+            PreviewCmd::OpenRecent(idx) => self.open_recent_index(idx, window, cx),
             PreviewCmd::ClearRecent => {
                 self.recent_docs.clear();
                 self.save_recent_docs();
-                self.set_toast("Cleared recent documents");
+                let msg = self.tr("Cleared recent documents");
+                self.set_toast(msg, cx);
             }
             PreviewCmd::CloseTab => {
                 self.cancel_rotation_anim(window);
@@ -1085,7 +1242,8 @@ impl PreviewView {
                 {
                     self.cancel_rotation_anim(window);
                     self.invalidate_active_renders();
-                    self.set_toast("Undid last action");
+                    let msg = self.tr("Undid last action");
+                    self.set_toast(msg, cx);
                 }
             }
             PreviewCmd::Redo => {
@@ -1094,15 +1252,19 @@ impl PreviewView {
                 {
                     self.cancel_rotation_anim(window);
                     self.invalidate_active_renders();
-                    self.set_toast("Redid last action");
+                    let msg = self.tr("Redid last action");
+                    self.set_toast(msg, cx);
                 }
             }
             PreviewCmd::ToggleFind => {
                 if !self.tabs.is_empty() {
                     self.search_open = !self.search_open;
                     self.search_cursor = 0;
-                    if !self.search_open {
+                    if self.search_open {
+                        self.search_caret.reset();
+                    } else {
                         self.search_query.clear();
+                        self.search_caret.disarm();
                     }
                 }
             }
@@ -1130,7 +1292,8 @@ impl PreviewView {
                     if rt.tab.delete_page(cur) {
                         self.cancel_rotation_anim(window);
                         self.invalidate_active_renders();
-                        self.set_toast("Deleted page");
+                        let msg = self.tr("Deleted page");
+                        self.set_toast(msg, cx);
                     }
                 }
             }
@@ -1241,6 +1404,7 @@ impl PreviewView {
             if self.search_open {
                 self.search_open = false;
                 self.search_query.clear();
+                self.search_caret.disarm();
                 cx.notify();
                 return;
             }
@@ -1253,6 +1417,24 @@ impl PreviewView {
                 self.adjust_open = false;
                 cx.notify();
                 return;
+            }
+            return;
+        }
+
+        if self.search_open && accel && key == "v" {
+            if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                for ch in clip.chars() {
+                    if ch.is_control() {
+                        continue;
+                    }
+                    if self.search_query.len() + ch.len_utf8() > 80 {
+                        break;
+                    }
+                    self.search_query.push(ch);
+                }
+                self.search_cursor = 0;
+                self.search_caret.reset();
+                cx.notify();
             }
             return;
         }
@@ -1284,9 +1466,11 @@ impl PreviewView {
             if key == "backspace" {
                 self.search_query.pop();
                 self.search_cursor = 0;
+                self.search_caret.reset();
                 cx.notify();
             } else if key == "enter" {
                 self.jump_search_match(if mods.shift { -1 } else { 1 });
+                self.search_caret.reset();
                 cx.notify();
             } else if let Some(ch) = event.keystroke.key_char.as_deref()
                 && !ch.chars().all(|c| c.is_control())
@@ -1294,6 +1478,7 @@ impl PreviewView {
             {
                 self.search_query.push_str(ch);
                 self.search_cursor = 0;
+                self.search_caret.reset();
                 cx.notify();
             }
             return;
@@ -1314,27 +1499,31 @@ impl PreviewView {
     fn palette(&self) -> PreviewPalette {
         if self.theme.is_dark() {
             PreviewPalette {
-                bg: 0x1A1B1E,
-                canvas: 0x141518,
-                toolbar: 0x24262B,
-                sidebar: 0x1E2024,
-                surface: 0x2E3138,
-                border: 0x363A43,
-                text: 0xECEFF4,
-                muted: 0x9BA3B0,
-                accent: 0x3B82F6,
+                bg: self.theme.panel_bg,
+                canvas: tint_color(self.theme.doc_bg, B_DARKEN_1_TINT),
+                toolbar: self.theme.panel_bg,
+                sidebar: tint_color(self.theme.panel_bg, B_DARKEN_1_TINT),
+                surface: self.theme.control_bg,
+                button_bg: self.theme.control_bg,
+                border: self.theme.control_border,
+                text: self.theme.panel_text,
+                muted: tint_color(self.theme.panel_text, 1.25),
+                accent: self.theme.control_highlight,
+                accent_text: self.theme.menu_selected_item_text,
             }
         } else {
             PreviewPalette {
-                bg: 0xECEEF2,
-                canvas: 0xDFE3EA,
-                toolbar: 0xF4F5F7,
-                sidebar: 0xEBEEF3,
-                surface: 0xFFFFFF,
-                border: 0xD0D5DD,
-                text: 0x1C1E21,
-                muted: 0x5C6470,
-                accent: 0x2F7CF6,
+                bg: self.theme.panel_bg,
+                canvas: tint_color(self.theme.panel_bg, B_DARKEN_1_TINT),
+                toolbar: tint_color(self.theme.panel_bg, 0.72),
+                sidebar: tint_color(self.theme.panel_bg, 0.90),
+                surface: self.theme.doc_bg,
+                button_bg: self.theme.control_bg,
+                border: self.theme.control_border,
+                text: self.theme.panel_text,
+                muted: tint_color(self.theme.panel_text, 0.70),
+                accent: self.theme.control_highlight,
+                accent_text: self.theme.menu_selected_item_text,
             }
         }
     }
@@ -1347,10 +1536,12 @@ struct PreviewPalette {
     toolbar: u32,
     sidebar: u32,
     surface: u32,
+    button_bg: u32,
     border: u32,
     text: u32,
     muted: u32,
     accent: u32,
+    accent_text: u32,
 }
 
 type MenuEntryRow = (MenuItem, Option<PreviewCmd>);
@@ -1770,21 +1961,24 @@ impl Render for PreviewView {
             window.focus(&self.focus_handle, cx);
         }
         let desired_title = match self.tabs.get(self.active_tab) {
-            Some(rt) => format!("{} — Preview", rt.tab.title),
-            None => "Preview".to_string(),
+            Some(rt) => self.tr_fmt("{title} — Preview", &[("{title}", &rt.tab.title)]),
+            None => self.tr("Preview"),
         };
         if desired_title != self.last_window_title {
             self.last_window_title = desired_title.clone();
             window.set_window_title(&desired_title);
         }
         if let Some((_, ts)) = &self.toast
-            && ts.elapsed() > Duration::from_secs(4)
+            && ts.elapsed() > TOAST_DURATION
         {
             self.toast = None;
+            self.toast_timer = None;
         }
         let pal = self.palette();
+        let m = PreviewLayoutMetrics::for_theme(&self.theme);
         let has_doc = !self.tabs.is_empty();
         let show_tabs = self.tabs.len() >= 2;
+        self.search_caret.ensure(has_doc && self.search_open, cx);
 
         // Haiku Menu Bar (File | Edit | View | Tools)
         let caps = self.capabilities();
@@ -1917,11 +2111,22 @@ impl Render for PreviewView {
             (0, 0, 100, 0, 0.0, 0.0, 0.0, Vec::new())
         };
 
+        let is_pdf_doc = self
+            .tabs
+            .get(self.active_tab)
+            .is_some_and(|rt| rt.tab.is_pdf);
+
         let doc_summary = self.tabs.get(self.active_tab).map(|rt| {
             if rt.tab.is_pdf {
-                format!("PDF • {} page(s)", rt.tab.page_count())
+                let count = rt.tab.page_count();
+                if count == 1 {
+                    self.tr("PDF • 1 page")
+                } else {
+                    let c = count.to_string();
+                    self.tr_fmt("PDF • {count} pages", &[("{count}", &c)])
+                }
             } else {
-                "Image".to_string()
+                self.tr("Image")
             }
         });
 
@@ -1929,27 +2134,27 @@ impl Render for PreviewView {
         let tab_bar = show_tabs.then(|| {
             div()
                 .w_full()
-                .h(px(32.0))
-                .px(px(8.0))
+                .h(px(m.tab_bar_h))
+                .px(px(m.gap_md))
                 .bg(rgb(pal.sidebar))
                 .border_b_1()
                 .border_color(rgb(pal.border))
                 .flex()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(m.gap_sm))
                 .children(tab_headers.into_iter().map(|(i, title, active)| {
                     div()
                         .id(SharedString::from(format!("tab-{i}")))
-                        .pl(px(10.0))
-                        .pr(px(6.0))
-                        .py(px(4.0))
+                        .pl(px((10.0 * m.ui_scale).round()))
+                        .pr(px((6.0 * m.ui_scale).round()))
+                        .py(px((4.0 * m.ui_scale).round()))
                         .rounded(px(6.0))
                         .cursor_pointer()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px((6.0 * m.ui_scale).round()))
                         .text_xs()
-                        .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
+                        .text_color(rgb(if active { pal.accent_text } else { pal.text }))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.cancel_rotation_anim(window);
                             this.reset_canvas_scroll();
@@ -1962,11 +2167,11 @@ impl Render for PreviewView {
                         .child(
                             div()
                                 .id(SharedString::from(format!("tab-close-{i}")))
-                                .px(px(4.0))
+                                .px(px(m.gap_sm))
                                 .rounded(px(4.0))
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(if active { 0xE2E8F0 } else { pal.muted }))
+                                .text_color(rgb(if active { pal.accent_text } else { pal.muted }))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
@@ -1986,13 +2191,151 @@ impl Render for PreviewView {
                 }))
         });
 
-        // On-demand Collapsible Markup Strip (toggled from Tools → Markup Toolbar)
+        // Compact everyday Document Toolbar (Krug ergonomics: common actions 1 click away)
+        let doc_toolbar = has_doc.then(|| {
+            let show_pager = is_pdf_doc || total_pages > 1;
+            let sep_h = (16.0 * m.ui_scale).round();
+            let left_group = {
+                let mut g = div()
+                    .flex()
+                    .items_center()
+                    .gap(px((6.0 * m.ui_scale).round()))
+                    .child(self.toolbar_cmd_btn(
+                        "tb-sidebar",
+                        &self.tr("Sidebar"),
+                        self.sidebar_open,
+                        true,
+                        PreviewCmd::ToggleSidebar,
+                        pal,
+                        m,
+                        cx,
+                    ));
+                if show_pager {
+                    g = g
+                        .child(div().w(px(1.0)).h(px(sep_h)).bg(rgb(pal.border)))
+                        .child(self.toolbar_cmd_btn(
+                            "tb-prev-page",
+                            "◀",
+                            false,
+                            caps.can_prev_page,
+                            PreviewCmd::PrevPage,
+                            pal,
+                            m,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .px(px(m.gap_sm))
+                                .text_xs()
+                                .text_color(rgb(pal.muted))
+                                .child(format!("{} / {}", cur_page + 1, total_pages.max(1))),
+                        )
+                        .child(self.toolbar_cmd_btn(
+                            "tb-next-page",
+                            "▶",
+                            false,
+                            caps.can_next_page,
+                            PreviewCmd::NextPage,
+                            pal,
+                            m,
+                            cx,
+                        ));
+                }
+                g
+            };
+
+            let center_group = div()
+                .flex()
+                .items_center()
+                .gap(px(m.gap_sm))
+                .child(self.toolbar_cmd_btn(
+                    "tb-zoom-out",
+                    "−",
+                    false,
+                    true,
+                    PreviewCmd::ZoomOut,
+                    pal,
+                    m,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .w(px(m.zoom_value_w))
+                        .flex()
+                        .justify_center()
+                        .text_xs()
+                        .text_color(rgb(pal.text))
+                        .child(format!("{zoom_pct}%")),
+                )
+                .child(self.toolbar_cmd_btn(
+                    "tb-zoom-in",
+                    "+",
+                    false,
+                    true,
+                    PreviewCmd::ZoomIn,
+                    pal,
+                    m,
+                    cx,
+                ))
+                .child(self.toolbar_cmd_btn(
+                    "tb-zoom-fit",
+                    &self.tr("Fit"),
+                    false,
+                    true,
+                    PreviewCmd::ZoomActual,
+                    pal,
+                    m,
+                    cx,
+                ));
+
+            let right_group = div()
+                .flex()
+                .items_center()
+                .gap(px((6.0 * m.ui_scale).round()))
+                .child(self.toolbar_cmd_btn(
+                    "tb-rotate",
+                    &self.tr("Rotate"),
+                    false,
+                    true,
+                    PreviewCmd::RotateRight,
+                    pal,
+                    m,
+                    cx,
+                ))
+                .child(self.toolbar_cmd_btn(
+                    "tb-markup",
+                    &self.tr("Markup"),
+                    self.markup_open,
+                    true,
+                    PreviewCmd::ToggleMarkup,
+                    pal,
+                    m,
+                    cx,
+                ));
+
+            div()
+                .id("preview-doc-toolbar")
+                .w_full()
+                .h(px(m.toolbar_h))
+                .px(px((12.0 * m.ui_scale).round()))
+                .bg(rgb(pal.toolbar))
+                .border_b_1()
+                .border_color(rgb(pal.border))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(left_group)
+                .child(center_group)
+                .child(right_group)
+        });
+
+        // On-demand Collapsible Markup Strip (toggled from Tools → Markup Toolbar or toolbar)
         let markup_bar = (has_doc && self.markup_open).then(|| {
             let swatches = [0xFFE066u32, 0xFF6B6B, 0x4ECDC4, 0x3B82F6, 0x111827];
             div()
                 .w_full()
-                .h(px(38.0))
-                .px(px(12.0))
+                .h(px(m.markup_bar_h))
+                .px(px((12.0 * m.ui_scale).round()))
                 .bg(rgb(pal.surface))
                 .border_b_1()
                 .border_color(rgb(pal.border))
@@ -2003,34 +2346,35 @@ impl Render for PreviewView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(m.gap_sm))
                         .children(AnnotationKind::TOOLBAR.into_iter().map(|tool| {
                             let active = self.active_tool == tool;
+                            let tool_text = self.tr(tool.label());
                             div()
                                 .id(SharedString::from(format!("tool-{}", tool.label())))
-                                .px(px(8.0))
-                                .py(px(4.0))
+                                .px(px(m.pad_x))
+                                .py(px((4.0 * m.ui_scale).round()))
                                 .rounded(px(5.0))
                                 .cursor_pointer()
                                 .text_xs()
-                                .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
+                                .text_color(rgb(if active { pal.accent_text } else { pal.text }))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.active_tool = tool;
                                     cx.notify();
                                 }))
-                                .child(tool.label())
+                                .child(tool_text)
                                 .animated(
                                     SharedString::from(format!("tool-anim-{}", tool.label())),
                                     Motion::snappy(),
                                 )
-                                .bg(if active { pal.accent } else { pal.toolbar })
+                                .bg(if active { pal.accent } else { pal.button_bg })
                         })),
                 )
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(m.gap_md))
                         .child(
                             div()
                                 .text_xs()
@@ -2041,8 +2385,8 @@ impl Render for PreviewView {
                             let sel = self.active_color == col;
                             div()
                                 .id(SharedString::from(format!("swatch-{i}")))
-                                .w(px(16.0))
-                                .h(px(16.0))
+                                .w(px(m.swatch_sz))
+                                .h(px(m.swatch_sz))
                                 .rounded_full()
                                 .bg(rgb(col))
                                 .border_2()
@@ -2057,12 +2401,12 @@ impl Render for PreviewView {
                             let can_undo = caps.can_undo;
                             let mut btn = div()
                                 .id("btn-markup-undo")
-                                .px(px(8.0))
-                                .py(px(3.0))
+                                .px(px(m.pad_x))
+                                .py(px(m.pad_y))
                                 .rounded(px(5.0))
                                 .border_1()
                                 .border_color(rgb(pal.border))
-                                .bg(rgb(pal.toolbar))
+                                .bg(rgb(pal.button_bg))
                                 .text_xs()
                                 .text_color(rgb(if can_undo { pal.text } else { pal.muted }))
                                 .child(self.tr("Undo"));
@@ -2077,9 +2421,17 @@ impl Render for PreviewView {
                             }
                             btn
                         })
-                        .child(self.strip_btn("btn-markup-close", "×", false, pal, cx, |this| {
-                            this.markup_open = false;
-                        })),
+                        .child(self.strip_btn(
+                            "btn-markup-close",
+                            "×",
+                            false,
+                            pal,
+                            m,
+                            cx,
+                            |this| {
+                                this.markup_open = false;
+                            },
+                        )),
                 )
                 .animated("markup-bar", Motion::snappy())
                 .transition(
@@ -2092,8 +2444,8 @@ impl Render for PreviewView {
         let adjust_bar = (has_doc && self.adjust_open).then(|| {
             div()
                 .w_full()
-                .h(px(38.0))
-                .px(px(12.0))
+                .h(px(m.adjust_bar_h))
+                .px(px((12.0 * m.ui_scale).round()))
                 .bg(rgb(pal.surface))
                 .border_b_1()
                 .border_color(rgb(pal.border))
@@ -2105,12 +2457,13 @@ impl Render for PreviewView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(14.0))
+                        .gap(px((14.0 * m.ui_scale).round()))
                         .child(self.adjust_control(
                             "exp",
                             &self.tr("Exposure"),
                             exposure,
                             pal,
+                            m,
                             cx,
                             |a, d| a.exposure = (a.exposure + d).clamp(-1.0, 1.0),
                         ))
@@ -2119,6 +2472,7 @@ impl Render for PreviewView {
                             &self.tr("Contrast"),
                             contrast,
                             pal,
+                            m,
                             cx,
                             |a, d| a.contrast = (a.contrast + d).clamp(-1.0, 1.0),
                         ))
@@ -2127,6 +2481,7 @@ impl Render for PreviewView {
                             &self.tr("Saturation"),
                             saturation,
                             pal,
+                            m,
                             cx,
                             |a, d| a.saturation = (a.saturation + d).clamp(-1.0, 1.0),
                         )),
@@ -2135,12 +2490,13 @@ impl Render for PreviewView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px((6.0 * m.ui_scale).round()))
                         .child(self.strip_btn(
                             "btn-adj-reset",
                             &self.tr("Reset"),
                             false,
                             pal,
+                            m,
                             cx,
                             |this| {
                                 if let Some(rt) = this.tabs.get_mut(this.active_tab)
@@ -2150,9 +2506,17 @@ impl Render for PreviewView {
                                 }
                             },
                         ))
-                        .child(self.strip_btn("btn-adj-close", "×", false, pal, cx, |this| {
-                            this.adjust_open = false;
-                        })),
+                        .child(self.strip_btn(
+                            "btn-adj-close",
+                            "×",
+                            false,
+                            pal,
+                            m,
+                            cx,
+                            |this| {
+                                this.adjust_open = false;
+                            },
+                        )),
                 )
                 .animated("adjust-bar", Motion::snappy())
                 .transition(
@@ -2166,7 +2530,7 @@ impl Render for PreviewView {
             let match_summary = if self.search_query.is_empty() {
                 String::new()
             } else if search_matches.is_empty() {
-                "0 matches".to_string()
+                self.tr("0 matches")
             } else {
                 format!(
                     "{} / {}",
@@ -2174,10 +2538,46 @@ impl Render for PreviewView {
                     search_matches.len()
                 )
             };
+            let caret_visible = self.search_caret.is_visible();
+            let caret_color = if caret_visible {
+                rgba((pal.text << 8) | 0xFF)
+            } else {
+                rgba(0x00000000)
+            };
+            let caret_el = div()
+                .w(px(1.5))
+                .h(px(m.caret_h))
+                .flex_shrink_0()
+                .bg(caret_color);
+            let mut input_box = div()
+                .w(px(m.search_input_w))
+                .px(px(m.pad_x))
+                .py(px((4.0 * m.ui_scale).round()))
+                .rounded(px(5.0))
+                .bg(rgb(pal.surface))
+                .border_1()
+                .border_color(rgb(pal.accent))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .text_color(rgb(if self.search_query.is_empty() {
+                    pal.muted
+                } else {
+                    pal.text
+                }));
+            if self.search_query.is_empty() {
+                input_box = input_box
+                    .child(caret_el)
+                    .child(div().ml(px(1.0)).child(self.tr("Type to search pages…")));
+            } else {
+                input_box = input_box
+                    .child(self.search_query.clone())
+                    .child(div().ml(px(1.0)).child(caret_el));
+            }
             div()
                 .w_full()
-                .h(px(36.0))
-                .px(px(12.0))
+                .h(px(m.search_bar_h))
+                .px(px((12.0 * m.ui_scale).round()))
                 .bg(rgb(pal.toolbar))
                 .border_b_1()
                 .border_color(rgb(pal.border))
@@ -2189,34 +2589,16 @@ impl Render for PreviewView {
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(8.0))
+                        .gap(px(m.gap_md))
                         .child(self.tr("Find:"))
-                        .child(
-                            div()
-                                .w(px(240.0))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(rgb(pal.surface))
-                                .border_1()
-                                .border_color(rgb(pal.accent))
-                                .text_color(rgb(if self.search_query.is_empty() {
-                                    pal.muted
-                                } else {
-                                    pal.text
-                                }))
-                                .child(if self.search_query.is_empty() {
-                                    self.tr("Type to search pages…")
-                                } else {
-                                    self.search_query.clone()
-                                }),
-                        )
+                        .child(input_box)
                         .child(div().text_color(rgb(pal.muted)).child(match_summary))
                         .child(self.strip_btn(
                             "btn-find-prev",
                             &self.tr("Prev"),
                             false,
                             pal,
+                            m,
                             cx,
                             |this| {
                                 this.jump_search_match(-1);
@@ -2227,43 +2609,54 @@ impl Render for PreviewView {
                             &self.tr("Next"),
                             false,
                             pal,
+                            m,
                             cx,
                             |this| {
                                 this.jump_search_match(1);
                             },
                         )),
                 )
-                .child(self.strip_btn("btn-find-close", "×", false, pal, cx, |this| {
-                    this.search_open = false;
-                    this.search_query.clear();
-                }))
+                .child(self.strip_btn(
+                    "btn-find-close",
+                    "×",
+                    false,
+                    pal,
+                    m,
+                    cx,
+                    |this| {
+                        this.search_open = false;
+                        this.search_query.clear();
+                        this.search_caret.disarm();
+                    },
+                ))
                 .animated("search-bar", Motion::ease_out(ms(150)))
                 .transition(true, Transition::opacity_from(0.5))
         });
 
-        // Collapsible Sidebar (auto-shown only for multi-page PDFs; toggleable from View → Sidebar)
+        // Collapsible Sidebar (auto-shown only for multi-page PDFs; toggleable from View → Sidebar or toolbar)
         let sidebar = (has_doc && self.sidebar_open).then(|| {
             let mut sb = div()
-                .w(px(SIDEBAR_WIDTH))
+                .w(px(m.sidebar_w))
                 .h_full()
                 .min_h(px(0.0))
                 .bg(rgb(pal.sidebar))
                 .border_r_1()
                 .border_color(rgb(pal.border))
-                .p(px(10.0))
+                .p(px((10.0 * m.ui_scale).round()))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .gap(px((10.0 * m.ui_scale).round()))
                 .child(
                     div()
                         .flex_shrink_0()
                         .flex()
-                        .gap(px(4.0))
+                        .gap(px(m.gap_sm))
                         .child(self.strip_btn(
                             "sb-thumbs",
                             &self.tr("Thumbnails"),
                             self.sidebar_mode == SidebarMode::Thumbnails,
                             pal,
+                            m,
                             cx,
                             |this| {
                                 this.sidebar_mode = SidebarMode::Thumbnails;
@@ -2274,6 +2667,7 @@ impl Render for PreviewView {
                             &self.tr("Outline"),
                             self.sidebar_mode == SidebarMode::Outline,
                             pal,
+                            m,
                             cx,
                             |this| {
                                 this.sidebar_mode = SidebarMode::Outline;
@@ -2290,7 +2684,7 @@ impl Render for PreviewView {
                 .track_scroll(&self.sidebar_scroll)
                 .flex()
                 .flex_col()
-                .gap(px(8.0));
+                .gap(px(m.gap_md));
 
             if let Some(rt) = self.tabs.get(self.active_tab) {
                 match self.sidebar_mode {
@@ -2300,14 +2694,17 @@ impl Render for PreviewView {
                             cur_page,
                             MAX_SIDEBAR_THUMBNAILS,
                         );
+                        let is_pdf = rt.tab.is_pdf;
                         let items: Vec<(usize, String, Option<Arc<RenderImage>>)> = range
                             .filter_map(|i| {
                                 let p = rt.tab.pages.get(i)?;
-                                Some((
-                                    i,
-                                    p.label.clone(),
-                                    rt.thumb_images.get(&p.source_index).cloned(),
-                                ))
+                                let label = if is_pdf {
+                                    let page_num = (i + 1).to_string();
+                                    self.tr_fmt("Page {page}", &[("{page}", &page_num)])
+                                } else {
+                                    self.tr("Image")
+                                };
+                                Some((i, label, rt.thumb_images.get(&p.source_index).cloned()))
                             })
                             .collect();
                         scroll_list = scroll_list.children(items.into_iter().map(
@@ -2315,15 +2712,15 @@ impl Render for PreviewView {
                                 let active = i == cur_page;
                                 let preview_box = if let Some(t) = thumb {
                                     img(t)
-                                        .w(px(110.0))
-                                        .h(px(130.0))
+                                        .w(px(m.thumb_w))
+                                        .h(px(m.thumb_h))
                                         .object_fit(ObjectFit::Contain)
                                         .rounded(px(3.0))
                                         .into_any_element()
                                 } else {
                                     div()
-                                        .w(px(110.0))
-                                        .h(px(130.0))
+                                        .w(px(m.thumb_w))
+                                        .h(px(m.thumb_h))
                                         .rounded(px(3.0))
                                         .bg(rgb(pal.toolbar))
                                         .border_1()
@@ -2339,13 +2736,13 @@ impl Render for PreviewView {
                                 div()
                                     .id(SharedString::from(format!("thumb-{i}")))
                                     .flex_shrink_0()
-                                    .p(px(6.0))
+                                    .p(px((6.0 * m.ui_scale).round()))
                                     .rounded(px(6.0))
                                     .cursor_pointer()
                                     .flex()
                                     .flex_col()
                                     .items_center()
-                                    .gap(px(4.0))
+                                    .gap(px(m.gap_sm))
                                     .border_2()
                                     .border_color(rgb(if active { pal.accent } else { pal.border }))
                                     .bg(rgb(pal.surface))
@@ -2378,8 +2775,8 @@ impl Render for PreviewView {
                             scroll_list = scroll_list.child(
                                 div()
                                     .id("outline-empty")
-                                    .px(px(8.0))
-                                    .py(px(16.0))
+                                    .px(px(m.pad_x))
+                                    .py(px((16.0 * m.ui_scale).round()))
                                     .text_xs()
                                     .text_color(rgb(pal.muted))
                                     .child(self.tr("No outline available")),
@@ -2388,22 +2785,27 @@ impl Render for PreviewView {
                             scroll_list = scroll_list.children(outline.into_iter().enumerate().map(
                                 |(i, item)| {
                                     let active = item.page_index == cur_page;
-                                    let indent = 8.0 + f32::from(item.level.min(6)) * 12.0;
+                                    let indent =
+                                        (8.0 + f32::from(item.level.min(6)) * 12.0) * m.ui_scale;
                                     div()
                                         .id(SharedString::from(format!("outline-{i}")))
                                         .flex_shrink_0()
-                                        .pl(px(indent))
-                                        .pr(px(8.0))
-                                        .py(px(6.0))
+                                        .pl(px(indent.round()))
+                                        .pr(px(m.pad_x))
+                                        .py(px((6.0 * m.ui_scale).round()))
                                         .rounded(px(5.0))
                                         .cursor_pointer()
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap(px(6.0))
+                                        .gap(px((6.0 * m.ui_scale).round()))
                                         .text_xs()
                                         .bg(rgb(if active { pal.accent } else { pal.sidebar }))
-                                        .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
+                                        .text_color(rgb(if active {
+                                            pal.accent_text
+                                        } else {
+                                            pal.text
+                                        }))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.cancel_rotation_anim(window);
                                             this.reset_canvas_scroll();
@@ -2419,7 +2821,7 @@ impl Render for PreviewView {
                                         .child(
                                             div()
                                                 .text_color(rgb(if active {
-                                                    0xE2E8F0
+                                                    pal.accent_text
                                                 } else {
                                                     pal.muted
                                                 }))
@@ -2466,13 +2868,26 @@ impl Render for PreviewView {
 
         let vp = window.viewport_size();
         let top_chrome_h = renku_menu_bar_height(&self.theme)
-            + if show_tabs { 32.0 } else { 0.0 }
-            + if has_doc && self.markup_open { 38.0 } else { 0.0 }
-            + if has_doc && self.adjust_open { 38.0 } else { 0.0 }
-            + if has_doc && self.search_open { 36.0 } else { 0.0 }
-            + 26.0;
+            + if show_tabs { m.tab_bar_h } else { 0.0 }
+            + if has_doc { m.toolbar_h } else { 0.0 }
+            + if has_doc && self.markup_open {
+                m.markup_bar_h
+            } else {
+                0.0
+            }
+            + if has_doc && self.adjust_open {
+                m.adjust_bar_h
+            } else {
+                0.0
+            }
+            + if has_doc && self.search_open {
+                m.search_bar_h
+            } else {
+                0.0
+            }
+            + m.status_bar_h;
         let sidebar_w = if has_doc && self.sidebar_open {
-            SIDEBAR_WIDTH
+            m.sidebar_w
         } else {
             0.0
         };
@@ -2606,7 +3021,7 @@ impl Render for PreviewView {
                                 } else {
                                     (0.5, 0.5)
                                 };
-                                this.place_markup_at(slot_idx, nx, ny);
+                                this.place_markup_at(slot_idx, nx, ny, cx);
                                 cx.notify();
                             }),
                         );
@@ -2630,12 +3045,18 @@ impl Render for PreviewView {
             .map(|(s, _)| s.clone())
             .unwrap_or_else(|| {
                 if has_doc {
-                    format!(
-                        "Page {} of {}  •  Zoom {}%  •  Rotation {}°",
-                        cur_page + 1,
-                        total_pages.max(1),
-                        zoom_pct,
-                        cur_rot
+                    let page_str = (cur_page + 1).to_string();
+                    let total_str = total_pages.max(1).to_string();
+                    let zoom_str = zoom_pct.to_string();
+                    let rot_str = cur_rot.to_string();
+                    self.tr_fmt(
+                        "Page {page} of {total}  •  Zoom {zoom}%  •  Rotation {rotation}°",
+                        &[
+                            ("{page}", &page_str),
+                            ("{total}", &total_str),
+                            ("{zoom}", &zoom_str),
+                            ("{rotation}", &rot_str),
+                        ],
                     )
                 } else {
                     self.tr("No document open  •  Press Alt+O to open a PDF or image")
@@ -2727,8 +3148,8 @@ impl Render for PreviewView {
                 .justify_center()
                 .child(
                     div()
-                        .w(px(420.0))
-                        .p(px(28.0))
+                        .w(px(m.empty_card_w))
+                        .p(px((28.0 * m.ui_scale).round()))
                         .rounded(px(12.0))
                         .bg(rgb(pal.surface))
                         .border_1()
@@ -2736,7 +3157,7 @@ impl Render for PreviewView {
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap(px(12.0))
+                        .gap(px((12.0 * m.ui_scale).round()))
                         .child(
                             div()
                                 .text_base()
@@ -2754,12 +3175,12 @@ impl Render for PreviewView {
                         .child(
                             div()
                                 .id("btn-empty-open")
-                                .mt(px(4.0))
-                                .px(px(18.0))
-                                .py(px(8.0))
+                                .mt(px(m.gap_sm))
+                                .px(px((18.0 * m.ui_scale).round()))
+                                .py(px(m.gap_md))
                                 .rounded(px(8.0))
                                 .bg(rgb(pal.accent))
-                                .text_color(rgb(0xFFFFFF))
+                                .text_color(rgb(pal.accent_text))
                                 .text_xs()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2783,6 +3204,7 @@ impl Render for PreviewView {
             .on_key_down(cx.listener(Self::on_key_down))
             .child(menu_bar)
             .children(tab_bar)
+            .children(doc_toolbar)
             .children(markup_bar)
             .children(adjust_bar)
             .children(search_bar)
@@ -2790,8 +3212,8 @@ impl Render for PreviewView {
             .child(
                 div()
                     .w_full()
-                    .h(px(26.0))
-                    .px(px(12.0))
+                    .h(px(m.status_bar_h))
+                    .px(px((12.0 * m.ui_scale).round()))
                     .bg(rgb(pal.toolbar))
                     .border_t_1()
                     .border_color(rgb(pal.border))
@@ -2808,57 +3230,107 @@ impl Render for PreviewView {
 }
 
 impl PreviewView {
+    #[allow(clippy::too_many_arguments)]
+    fn toolbar_cmd_btn(
+        &self,
+        id: &'static str,
+        label: &str,
+        active: bool,
+        enabled: bool,
+        cmd: PreviewCmd,
+        pal: PreviewPalette,
+        m: PreviewLayoutMetrics,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut btn = div()
+            .id(id)
+            .px(px(m.pad_x))
+            .py(px(m.pad_y))
+            .rounded(px(5.0))
+            .border_1()
+            .border_color(rgb(if active { pal.accent } else { pal.border }))
+            .bg(rgb(if active { pal.accent } else { pal.button_bg }))
+            .text_xs()
+            .text_color(rgb(if active {
+                pal.accent_text
+            } else if enabled {
+                pal.text
+            } else {
+                pal.muted
+            }))
+            .child(label.to_string());
+        if enabled {
+            btn = btn
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.execute_cmd(cmd, window, cx);
+                }));
+        } else {
+            btn = btn.opacity(0.42);
+        }
+        btn.into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn strip_btn(
         &self,
         id: &'static str,
         label: &str,
         active: bool,
         pal: PreviewPalette,
+        m: PreviewLayoutMetrics,
         cx: &mut Context<Self>,
         action: impl Fn(&mut Self) + 'static,
     ) -> impl IntoElement {
         div()
             .id(id)
-            .px(px(8.0))
-            .py(px(3.0))
+            .px(px(m.pad_x))
+            .py(px(m.pad_y))
             .rounded(px(5.0))
             .cursor_pointer()
             .border_1()
             .border_color(rgb(if active { pal.accent } else { pal.border }))
             .text_xs()
-            .text_color(rgb(if active { 0xFFFFFF } else { pal.text }))
+            .text_color(rgb(if active { pal.accent_text } else { pal.text }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 action(this);
                 cx.notify();
             }))
             .child(label.to_string())
-            .animated(SharedString::from(format!("strip-anim-{id}")), Motion::snappy())
-            .bg(if active { pal.accent } else { pal.toolbar })
+            .animated(
+                SharedString::from(format!("strip-anim-{id}")),
+                Motion::snappy(),
+            )
+            .bg(if active { pal.accent } else { pal.button_bg })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn adjust_control(
         &self,
         key: &'static str,
         label: &str,
         value: f32,
         pal: PreviewPalette,
+        m: PreviewLayoutMetrics,
         cx: &mut Context<Self>,
         mutate: impl Fn(&mut renku_preview::document::ImageAdjustments, f32) + Copy + 'static,
     ) -> impl IntoElement {
         let id_minus: SharedString = format!("btn-adj-{key}-m").into();
         let id_plus: SharedString = format!("btn-adj-{key}-p").into();
+        let step_px = (6.0 * m.ui_scale).round();
+        let step_py = (2.0 * m.ui_scale).round();
         div()
             .flex()
             .items_center()
-            .gap(px(5.0))
+            .gap(px((5.0 * m.ui_scale).round()))
             .child(div().text_color(rgb(pal.muted)).child(format!("{label}:")))
             .child(
                 div()
                     .id(id_minus)
-                    .px(px(6.0))
-                    .py(px(2.0))
+                    .px(px(step_px))
+                    .py(px(step_py))
                     .rounded(px(4.0))
-                    .bg(rgb(pal.toolbar))
+                    .bg(rgb(pal.button_bg))
                     .border_1()
                     .border_color(rgb(pal.border))
                     .cursor_pointer()
@@ -2874,7 +3346,7 @@ impl PreviewView {
             )
             .child(
                 div()
-                    .w(px(34.0))
+                    .w(px(m.color_value_w))
                     .flex()
                     .justify_center()
                     .text_color(rgb(pal.text))
@@ -2883,10 +3355,10 @@ impl PreviewView {
             .child(
                 div()
                     .id(id_plus)
-                    .px(px(6.0))
-                    .py(px(2.0))
+                    .px(px(step_px))
+                    .py(px(step_py))
                     .rounded(px(4.0))
-                    .bg(rgb(pal.toolbar))
+                    .bg(rgb(pal.button_bg))
                     .border_1()
                     .border_color(rgb(pal.border))
                     .cursor_pointer()
@@ -3703,8 +4175,10 @@ mod tests {
             });
 
             // Switch sidebar to Outline tab via click and click "Appendix" (outline-1) -> jumps to page 15
-            let bar_h = renku_menu_bar_height(&HaikuTheme::light());
-            let sb_tabs_y = bar_h + 20.0;
+            let light = HaikuTheme::light();
+            let bar_h = renku_menu_bar_height(&light);
+            let m = PreviewLayoutMetrics::for_theme(&light);
+            let sb_tabs_y = bar_h + m.toolbar_h + 20.0;
             click_win(cx, win, 118.0, sb_tabs_y);
             draw_win(cx, win);
             let _ = handle.update(cx, |v, _, _| {
@@ -3794,8 +4268,10 @@ mod tests {
             draw_win(cx, win);
 
             // Clicking disabled btn-markup-undo when !can_undo is a safe no-op (no toast)
-            let bar_h = renku_menu_bar_height(&HaikuTheme::light());
-            let markup_y = bar_h + 19.0;
+            let light = HaikuTheme::light();
+            let bar_h = renku_menu_bar_height(&light);
+            let m = PreviewLayoutMetrics::for_theme(&light);
+            let markup_y = bar_h + m.toolbar_h + m.markup_bar_h * 0.5;
             let undo_btn_x = 1080.0 - 12.0 - 24.0 - 8.0 - 22.0;
             click_win(cx, win, undo_btn_x, markup_y);
             draw_win(cx, win);
@@ -3950,8 +4426,10 @@ mod tests {
             });
             draw_win(cx, win);
 
-            let bar_h = renku_menu_bar_height(&HaikuTheme::light());
-            let adjust_y = bar_h + 19.0;
+            let light = HaikuTheme::light();
+            let bar_h = renku_menu_bar_height(&light);
+            let m = PreviewLayoutMetrics::for_theme(&light);
+            let adjust_y = bar_h + m.toolbar_h + m.adjust_bar_h * 0.5;
             // Click the `-` button of Exposure, Contrast, and Saturation, then `+` once on Exposure
             let mut probe_x = 55_i32;
             let mut hit_exp = false;
@@ -4068,5 +4546,300 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hidpi_18pt_scaling_scales_all_bars_sidebar_and_readouts_and_renders_cleanly() {
+        let mut theme_12 = HaikuTheme::light();
+        theme_12.plain_font_size = 12.0;
+        let m12 = PreviewLayoutMetrics::for_theme(&theme_12);
+        assert!((m12.ui_scale - 1.0).abs() < 1e-4);
+
+        let mut theme_18 = HaikuTheme::dark();
+        theme_18.plain_font_size = 18.0;
+        let m18 = PreviewLayoutMetrics::for_theme(&theme_18);
+        assert!((m18.ui_scale - 1.5).abs() < 1e-4);
+        assert_eq!(m18.tab_bar_h, 48.0);
+        assert_eq!(m18.toolbar_h, 54.0);
+        assert_eq!(m18.markup_bar_h, 57.0);
+        assert_eq!(m18.adjust_bar_h, 57.0);
+        assert_eq!(m18.search_bar_h, 54.0);
+        assert_eq!(m18.status_bar_h, 39.0);
+        assert_eq!(m18.sidebar_w, 315.0);
+        assert_eq!(m18.color_value_w, 54.0);
+        assert_eq!(m18.search_input_w, 360.0);
+        assert!(m18.color_value_w > m12.color_value_w);
+        assert!(m18.sidebar_w > m12.sidebar_w);
+        assert!(m18.status_bar_h > m12.status_bar_h);
+
+        // Headless GPUI render at 18pt with set_rem_size(16.0 * 1.5) and every bar active
+        let dir = std::env::temp_dir().join(format!(
+            "renku_preview_18pt_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf_a = dir.join("doc_a.pdf");
+        let pdf_b = dir.join("doc_b.pdf");
+        std::fs::write(&pdf_a, make_pdf_bytes(&["Alpha 1", "Alpha 2"], true)).unwrap();
+        std::fs::write(&pdf_b, make_pdf_bytes(&["Beta 1"], false)).unwrap();
+        let recent = dir.join("recent.txt");
+
+        let platform = RenkuPlatform::new_headless_software(2);
+        let platform_for_app = platform.clone();
+        let passed = Rc::new(std::cell::Cell::new(false));
+        let passed_app = passed.clone();
+        gpui::Application::with_platform(platform).run(move |cx| {
+            let bounds = Bounds::centered(None, gpui::size(px(1440.0), px(900.0)), cx);
+            let open_task = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    titlebar: None,
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let mut theme = HaikuTheme::dark();
+                    theme.plain_font_size = 18.0;
+                    theme.bold_font_size = 18.0;
+                    let ui_scale = PreviewLayoutMetrics::for_theme(&theme).ui_scale;
+                    window.set_rem_size(px(16.0 * ui_scale));
+                    let catalog = Catalog::load_with_overlay(Some("de_DE"), None);
+                    cx.new(|cx| {
+                        PreviewView::new_with_recent_path(
+                            platform_for_app,
+                            theme,
+                            catalog,
+                            vec![pdf_a, pdf_b],
+                            Some(recent),
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            );
+            let passed_win = passed_app.clone();
+            cx.spawn(async move |cx| {
+                let handle = open_task.await.unwrap();
+                let win: AnyWindowHandle = handle.into();
+                let _ = handle.update(cx, |view, window, cx| {
+                    view.execute_cmd(PreviewCmd::ToggleMarkup, window, cx);
+                    view.execute_cmd(PreviewCmd::ToggleAdjust, window, cx);
+                    view.execute_cmd(PreviewCmd::ToggleFind, window, cx);
+                    assert!(view.markup_open && view.adjust_open && view.search_open);
+                    assert_eq!(view.catalog.lang(), "de");
+                });
+                draw_win(cx, win);
+                let _ = handle.update(cx, |view, _, _| {
+                    assert_eq!(view.last_window_title, "doc_a.pdf — Vorschau");
+                    let sb_bounds = view.sidebar_scroll.bounds();
+                    assert!(
+                        f32::from(sb_bounds.size.width) > 250.0,
+                        "18pt sidebar must scale up from 210px, got {:?}",
+                        sb_bounds.size.width
+                    );
+                });
+                passed_win.set(true);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert!(passed.get(), "18pt headless GPUI test did not complete");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_bar_caret_blink_state_arms_resets_and_disarms_and_toast_arms_timer() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_preview_caret_toast_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("find.pdf");
+        std::fs::write(&pdf, make_pdf_bytes(&["Needle One", "Needle Two"], false)).unwrap();
+        let recent = dir.join("recent.txt");
+
+        run_headless_window(vec![pdf], recent, |handle, cx| {
+            let win: AnyWindowHandle = handle.into();
+            let none_mod = gpui::Modifiers::default();
+            let alt = gpui::Modifiers {
+                alt: true,
+                ..Default::default()
+            };
+
+            // Initially Find is closed -> caret timer must NOT be armed (0 Hz idle)
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(!view.search_open);
+                assert!(!view.search_caret.is_timer_armed());
+            });
+
+            // Open Find (Alt+F) -> caret visible & timer armed after render
+            dispatch_win(cx, win, test_key("f", None, alt));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(view.search_open);
+                assert!(view.search_caret.is_visible());
+                assert!(view.search_caret.is_timer_armed());
+            });
+
+            // Typing and Backspace keep caret solid visible (reset)
+            dispatch_win(cx, win, test_key("n", Some("N"), none_mod));
+            dispatch_win(cx, win, test_key("e", Some("e"), none_mod));
+            dispatch_win(cx, win, test_key("backspace", None, none_mod));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.search_query, "N");
+                assert!(view.search_caret.is_visible());
+                assert!(view.search_caret.is_timer_armed());
+            });
+
+            // Paste (Alt+V) appends sanitized clipboard text and resets caret
+            let _ = handle.update(cx, |_, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("eedle\n".to_string()));
+            });
+            dispatch_win(cx, win, test_key("v", None, alt));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert_eq!(view.search_query, "Needle");
+                assert!(view.search_caret.is_visible());
+            });
+
+            // Closing Find with Escape disarms caret timer immediately (0 Hz idle)
+            dispatch_win(cx, win, test_key("escape", None, none_mod));
+            draw_win(cx, win);
+            let _ = handle.update(cx, |view, _, _| {
+                assert!(!view.search_open);
+                assert!(view.search_query.is_empty());
+                assert!(!view.search_caret.is_timer_armed());
+            });
+
+            // Setting a toast arms a one-shot auto-dismiss timer task
+            let _ = handle.update(cx, |view, _, cx| {
+                view.set_toast("Saved", cx);
+                assert!(view.toast.is_some());
+                assert!(view.toast_timer.is_some());
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn document_toolbar_buttons_drive_navigation_zoom_rotate_sidebar_and_markup() {
+        let dir = std::env::temp_dir().join(format!(
+            "renku_preview_toolbar_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let pdf = dir.join("slides.pdf");
+        std::fs::write(&pdf, make_pdf_bytes(&["Slide 1", "Slide 2", "Slide 3"], false)).unwrap();
+        let recent = dir.join("recent.txt");
+
+        run_headless_window(vec![pdf], recent, |handle, cx| {
+            let win: AnyWindowHandle = handle.into();
+            draw_win(cx, win);
+
+            let light = HaikuTheme::light();
+            let bar_h = renku_menu_bar_height(&light);
+            let m = PreviewLayoutMetrics::for_theme(&light);
+            let tb_y = bar_h + m.toolbar_h * 0.5;
+
+            // Leftmost button: Sidebar toggle
+            let initial_sb = handle.update(cx, |v, _, _| v.sidebar_open).unwrap();
+            click_win(cx, win, 36.0, tb_y);
+            draw_win(cx, win);
+            let _ = handle.update(cx, |v, _, _| {
+                assert_ne!(v.sidebar_open, initial_sb, "tb-sidebar click must toggle sidebar");
+            });
+
+            // Next page button in left group, then Prev page back to page 1
+            for probe_x in (110..210).step_by(8) {
+                if handle.update(cx, |v, _, _| v.tabs[0].tab.current_page == 1).unwrap() {
+                    break;
+                }
+                click_win(cx, win, probe_x as f32, tb_y);
+                draw_win(cx, win);
+            }
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(v.tabs[0].tab.current_page, 1, "tb-next-page must advance to page 2");
+            });
+
+            // Center group: Zoom In (+), Fit (reset to 100%), Zoom Out (−)
+            for probe_x in (520..600).step_by(8) {
+                if handle.update(cx, |v, _, _| v.tabs[0].tab.zoom > 1.1).unwrap() {
+                    break;
+                }
+                click_win(cx, win, probe_x as f32, tb_y);
+                draw_win(cx, win);
+            }
+            let _ = handle.update(cx, |v, _, _| {
+                assert!(v.tabs[0].tab.zoom > 1.1, "tb-zoom-in must increase zoom");
+            });
+            for probe_x in (560..640).step_by(8) {
+                if handle
+                    .update(cx, |v, _, _| (v.tabs[0].tab.zoom - 1.0).abs() < 1e-4)
+                    .unwrap()
+                {
+                    break;
+                }
+                click_win(cx, win, probe_x as f32, tb_y);
+                draw_win(cx, win);
+            }
+            let _ = handle.update(cx, |v, _, _| {
+                assert!(
+                    (v.tabs[0].tab.zoom - 1.0).abs() < 1e-4,
+                    "tb-zoom-fit must reset zoom to 100%"
+                );
+            });
+            for probe_x in (440..520).step_by(8) {
+                if handle.update(cx, |v, _, _| v.tabs[0].tab.zoom < 0.9).unwrap() {
+                    break;
+                }
+                click_win(cx, win, probe_x as f32, tb_y);
+                draw_win(cx, win);
+            }
+            let _ = handle.update(cx, |v, _, _| {
+                assert!(v.tabs[0].tab.zoom < 0.9, "tb-zoom-out must decrease zoom");
+            });
+
+            // Rightmost button: Markup toggle
+            click_win(cx, win, 1080.0 - 36.0, tb_y);
+            draw_win(cx, win);
+            let _ = handle.update(cx, |v, _, _| {
+                assert!(v.markup_open, "tb-markup click must open markup bar");
+            });
+
+            // Rotate button just left of Markup
+            for probe_x in (960..1020).step_by(8) {
+                if handle
+                    .update(cx, |v, _, _| v.tabs[0].tab.pages[1].rotation_deg == 90)
+                    .unwrap()
+                {
+                    break;
+                }
+                click_win(cx, win, probe_x as f32, tb_y);
+                draw_win(cx, win);
+            }
+            let _ = handle.update(cx, |v, _, _| {
+                assert_eq!(
+                    v.tabs[0].tab.pages[1].rotation_deg, 90,
+                    "tb-rotate click must rotate current page 90°"
+                );
+            });
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incoming_watcher_backs_off_to_low_frequency_when_idle() {
+        assert_eq!(next_incoming_poll_delay(0), Duration::from_millis(250));
+        assert_eq!(next_incoming_poll_delay(5), Duration::from_millis(500));
+        assert!(
+            next_incoming_poll_delay(10) >= Duration::from_secs(2),
+            "idle incoming watcher must back off to >= 2s (<= 0.5 Hz)"
+        );
     }
 }

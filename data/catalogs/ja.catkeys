@@ -51,3 +51,52 @@ Supported formats: PDF • PNG • JPEG • WebP • GIF • BMP	Preview		対応
 No document open  •  Press Alt+O to open a PDF or image	Preview		ドキュメントが開かれていません  •  Alt+OでPDFまたは画像を開く
 Failed to open	Preview		開けませんでした
 No outline available	Preview		アウトラインはありません
+Preview	Preview		プレビュー
+{title} — Preview	Preview		{title} — プレビュー
+Document	Preview		ドキュメント
+Fit	Preview		全体表示
+Rotate	Preview		回転
+Markup	Preview		マークアップ
+Page {page} of {total}  •  Zoom {zoom}%  •  Rotation {rotation}°	Preview		ページ {page} / {total}  •  拡大率 {zoom}%  •  回転 {rotation}°
+PDF • 1 page	Preview		PDF • 1ページ
+PDF • {count} pages	Preview		PDF • {count}ページ
+Image	Preview		画像
+Page {page}	Preview		ページ {page}
+0 matches	Preview		一致なし
+Open PDF or Image	Preview		PDFまたは画像を開く
+Export	Preview		書き出し
+Export as {format}	Preview		{format}として書き出す
+Exported to {path}	Preview		{path} に書き出しました
+Export failed: {error}	Preview		書き出しに失敗しました: {error}
+Could not prepare this page for export	Preview		このページを書き出す準備ができませんでした
+Page setup updated	Preview		ページ設定を更新しました
+No pages to print	Preview		印刷するページがありません
+Could not read this PDF for printing	Preview		印刷用にこのPDFを読み込めませんでした
+Could not prepare page {page} for printing	Preview		印刷用にページ {page} を準備できませんでした
+No pages in selected range	Preview		指定された範囲にページがありません
+Sent 1 page to printer	Preview		1ページをプリンターに送信しました
+Sent {count} pages to printer	Preview		{count}ページをプリンターに送信しました
+Added {tool} markup	Preview		「{tool}」マークアップを追加しました
+Cleared recent documents	Preview		最近使ったドキュメントを消去しました
+Undid last action	Preview		最後の操作を取り消しました
+Redid last action	Preview		最後の操作をやり直しました
+Deleted page	Preview		ページを削除しました
+Could not open {count} file(s) — select a valid PDF or image	Preview		{count}件のファイルを開けませんでした — 有効なPDFまたは画像を選択してください
+Maximum of {max} open tabs reached — close a tab first	Preview		開けるタブの上限（{max}個）に達しました — 先にタブを閉じてください
+Could not open {name} — removed from recent documents	Preview		{name} を開けませんでした — 最近使った項目から削除しました
+The system file picker is unavailable	Preview		システムのファイル選択ダイアログを使用できません
+The system save dialog is unavailable	Preview		システムの保存ダイアログを使用できません
+Could not open the file picker	Preview		ファイル選択ダイアログを開けませんでした
+Could not open the save dialog	Preview		保存ダイアログを開けませんでした
+Could not complete file selection	Preview		ファイルの選択を完了できませんでした
+Could not complete saving	Preview		保存を完了できませんでした
+Highlight	Preview		蛍光ペン
+Underline	Preview		下線
+Strike	Preview		取り消し線
+Note	Preview		メモ
+Pen	Preview		ペン
+Box	Preview		四角形
+Arrow	Preview		矢印
+Callout	Preview		吹き出し
+Redact	Preview		黒塗り
+Sign	Preview		署名

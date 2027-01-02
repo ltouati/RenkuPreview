@@ -41,21 +41,38 @@ pub fn parse_filepanel_output(raw: &[u8]) -> Vec<PathBuf> {
     paths
 }
 
-/// Open Haiku's native `BFilePanel` via `/boot/system/bin/filepanel` so the user
-/// can choose one or more PDF or image files.
+/// Open Haiku's native `BFilePanel` so the user can choose one or more PDF or image files.
 ///
 /// Returns `Ok(vec![])` if the user cancelled the dialog.
 pub fn show_native_open_dialog() -> Result<Vec<PathBuf>, String> {
+    show_native_open_dialog_with_title("Open PDF or Image")
+}
+
+/// Open Haiku's native `BFilePanel` with a localized window title.
+///
+/// Returns `Ok(vec![])` if the user cancelled the dialog.
+pub fn show_native_open_dialog_with_title(title: &str) -> Result<Vec<PathBuf>, String> {
     let bin = Path::new(FILEPANEL_BIN);
     if !bin.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Err("Native file panel (/boot/system/bin/filepanel) is unavailable".into());
+        return Err("The system file picker is unavailable".into());
     }
+    let safe_title: String = title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let trimmed_title = safe_title.trim();
+    let panel_title = if trimmed_title.is_empty() || trimmed_title.starts_with('-') {
+        "Open PDF or Image"
+    } else {
+        trimmed_title
+    };
     let mut cmd = Command::new(bin);
     cmd.arg("-l")
         .arg("-k")
         .arg("f")
         .arg("-t")
-        .arg("Open PDF or Image")
+        .arg(panel_title)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -67,7 +84,7 @@ pub fn show_native_open_dialog() -> Result<Vec<PathBuf>, String> {
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to launch file panel: {e}"))?;
+        .map_err(|_| "Could not open the file picker".to_string())?;
     let mut buf = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         let _ = stdout
@@ -76,14 +93,14 @@ pub fn show_native_open_dialog() -> Result<Vec<PathBuf>, String> {
     }
     let status = child
         .wait()
-        .map_err(|e| format!("Failed waiting for file panel: {e}"))?;
+        .map_err(|_| "Could not complete file selection".to_string())?;
     if !status.success() && status.code() != Some(1) {
-        return Err(format!("File panel exited with status {status}"));
+        return Err("Could not open the file picker".into());
     }
     Ok(parse_filepanel_output(&buf))
 }
 
-/// Open Haiku's native Save `BFilePanel` via `/boot/system/bin/filepanel -s`.
+/// Open Haiku's native Save `BFilePanel`.
 /// Returns `Ok(None)` if cancelled.
 pub fn show_native_save_dialog(
     title: &str,
@@ -91,7 +108,7 @@ pub fn show_native_save_dialog(
 ) -> Result<Option<PathBuf>, String> {
     let bin = Path::new(FILEPANEL_BIN);
     if !bin.symlink_metadata().is_ok_and(|m| m.is_file()) {
-        return Err("Native file panel (/boot/system/bin/filepanel) is unavailable".into());
+        return Err("The system save dialog is unavailable".into());
     }
     let safe_title: String = title
         .chars()
@@ -139,7 +156,7 @@ pub fn show_native_save_dialog(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to launch save panel: {e}"))?;
+        .map_err(|_| "Could not open the save dialog".to_string())?;
     let mut buf = Vec::new();
     if let Some(stdout) = child.stdout.take() {
         let _ = stdout
@@ -148,9 +165,9 @@ pub fn show_native_save_dialog(
     }
     let status = child
         .wait()
-        .map_err(|e| format!("Failed waiting for save panel: {e}"))?;
+        .map_err(|_| "Could not complete saving".to_string())?;
     if !status.success() && status.code() != Some(1) {
-        return Err(format!("Save panel exited with status {status}"));
+        return Err("Could not open the save dialog".into());
     }
     Ok(parse_filepanel_output(&buf).into_iter().next())
 }
@@ -288,5 +305,18 @@ mod tests {
             rdef.contains("B_SINGLE_LAUNCH"),
             "RenkuPreview.rdef should use B_SINGLE_LAUNCH so double-clicking a second PDF opens a tab in the running Preview"
         );
+    }
+
+    #[test]
+    fn unavailable_dialog_errors_use_plain_language_without_raw_paths() {
+        if !Path::new(FILEPANEL_BIN).exists() {
+            let open_err = show_native_open_dialog_with_title("Open PDF or Image").unwrap_err();
+            assert!(!open_err.contains("/boot/system/bin/filepanel"), "got: {open_err}");
+            assert_eq!(open_err, "The system file picker is unavailable");
+
+            let save_err = show_native_save_dialog("Export", "out.png").unwrap_err();
+            assert!(!save_err.contains("/boot/system/bin/filepanel"), "got: {save_err}");
+            assert_eq!(save_err, "The system save dialog is unavailable");
+        }
     }
 }

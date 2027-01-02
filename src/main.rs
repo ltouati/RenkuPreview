@@ -13,8 +13,10 @@ use renku_preview::document::{ExportFormat, ImageAdjustments};
 use renku_preview::i18n::{APP_SIGNATURE, Catalog};
 use renku_preview::open_dialog::merge_open_paths;
 use renku_preview::render::{decode_raster_image, read_regular_bounded, render_pdf_page};
+use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::rc::Rc;
 use std::sync::Arc;
 
 fn print_help() {
@@ -163,11 +165,37 @@ fn main() -> ExitCode {
         }
     };
 
+    type OpenUrlTarget = Rc<RefCell<Option<(gpui::WeakEntity<PreviewView>, gpui::AsyncApp)>>>;
     let platform_for_app = platform.clone();
-    Application::with_platform(platform).run(move |cx| {
+    let app = Application::with_platform(platform);
+    let pending_open_urls: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let open_target: OpenUrlTarget = Rc::new(RefCell::new(None));
+    {
+        let pending = Rc::clone(&pending_open_urls);
+        let target = Rc::clone(&open_target);
+        app.on_open_urls(move |urls| {
+            if urls.is_empty() {
+                return;
+            }
+            if let Some((weak_view, async_app)) = target.borrow().as_ref().cloned() {
+                async_app
+                    .spawn(async move |cx| {
+                        let _ = weak_view.update(cx, |view, cx| {
+                            view.open_incoming_paths(urls, cx);
+                        });
+                    })
+                    .detach();
+            } else {
+                pending.borrow_mut().extend(urls);
+            }
+        });
+    }
+    app.run(move |cx| {
         // Drain any Tracker B_REFS_RECEIVED paths already delivered to
         // BApplication before the window opens.
-        let initial_files = merge_open_paths(files, platform_for_app.poll_app_open_paths());
+        let mut startup_refs = platform_for_app.poll_app_open_paths();
+        startup_refs.extend(pending_open_urls.borrow_mut().drain(..));
+        let initial_files = merge_open_paths(files, startup_refs);
         let mut theme = HaikuTheme::from_system();
         let sys_plain = theme.plain_font_size;
         let sys_bold = theme.bold_font_size;
@@ -194,10 +222,11 @@ fn main() -> ExitCode {
         let win_w = (1080.0 * ui_scale).round().min(max_w);
         let win_h = (720.0 * ui_scale).round().min(max_h);
         let bounds = Bounds::centered(None, size(px(win_w), px(win_h)), cx);
+        let window_title = catalog.tr("Preview").to_string();
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Preview".into()),
+                title: Some(window_title.into()),
                 ..Default::default()
             }),
             focus: true,
@@ -205,9 +234,21 @@ fn main() -> ExitCode {
             ..Default::default()
         };
         let platform_for_view = platform_for_app.clone();
+        let target_for_view = Rc::clone(&open_target);
+        let pending_for_view = Rc::clone(&pending_open_urls);
         cx.open_window(options, move |window, cx| {
             window.set_rem_size(px(16.0 * ui_scale));
-            cx.new(|cx| PreviewView::new(platform_for_view, theme, catalog, initial_files, window, cx))
+            let view = cx.new(|cx| {
+                PreviewView::new(platform_for_view, theme, catalog, initial_files, window, cx)
+            });
+            let late_refs: Vec<String> = pending_for_view.borrow_mut().drain(..).collect();
+            if !late_refs.is_empty() {
+                view.update(cx, |v, cx| {
+                    v.open_incoming_paths(late_refs, cx);
+                });
+            }
+            *target_for_view.borrow_mut() = Some((view.downgrade(), cx.to_async()));
+            view
         })
         .detach();
     });

@@ -51,3 +51,52 @@ Supported formats: PDF • PNG • JPEG • WebP • GIF • BMP	Preview		Format
 No document open  •  Press Alt+O to open a PDF or image	Preview		Aucun document ouvert  •  Appuyez sur Alt+O pour ouvrir un PDF ou une image
 Failed to open	Preview		Échec de l’ouverture
 No outline available	Preview		Aucun plan disponible
+Preview	Preview		Aperçu
+{title} — Preview	Preview		{title} — Aperçu
+Document	Preview		Document
+Fit	Preview		Ajuster
+Rotate	Preview		Pivoter
+Markup	Preview		Annoter
+Page {page} of {total}  •  Zoom {zoom}%  •  Rotation {rotation}°	Preview		Page {page} sur {total}  •  Zoom {zoom}%  •  Rotation {rotation}°
+PDF • 1 page	Preview		PDF • 1 page
+PDF • {count} pages	Preview		PDF • {count} pages
+Image	Preview		Image
+Page {page}	Preview		Page {page}
+0 matches	Preview		0 résultat
+Open PDF or Image	Preview		Ouvrir un PDF ou une image
+Export	Preview		Exporter
+Export as {format}	Preview		Exporter en {format}
+Exported to {path}	Preview		Exporté vers {path}
+Export failed: {error}	Preview		Échec de l’exportation : {error}
+Could not prepare this page for export	Preview		Impossible de préparer cette page pour l’exportation
+Page setup updated	Preview		Mise en page mise à jour
+No pages to print	Preview		Aucune page à imprimer
+Could not read this PDF for printing	Preview		Impossible de lire ce PDF pour l’impression
+Could not prepare page {page} for printing	Preview		Impossible de préparer la page {page} pour l’impression
+No pages in selected range	Preview		Aucune page dans la plage sélectionnée
+Sent 1 page to printer	Preview		1 page envoyée à l’imprimante
+Sent {count} pages to printer	Preview		{count} pages envoyées à l’imprimante
+Added {tool} markup	Preview		Annotation « {tool} » ajoutée
+Cleared recent documents	Preview		Historique des documents récents effacé
+Undid last action	Preview		Dernière action annulée
+Redid last action	Preview		Dernière action rétablie
+Deleted page	Preview		Page supprimée
+Could not open {count} file(s) — select a valid PDF or image	Preview		Impossible d’ouvrir {count} fichier(s) — choisissez un PDF ou une image valide
+Maximum of {max} open tabs reached — close a tab first	Preview		Nombre maximal de {max} onglets ouverts atteint — fermez d’abord un onglet
+Could not open {name} — removed from recent documents	Preview		Impossible d’ouvrir {name} — retiré des documents récents
+The system file picker is unavailable	Preview		Le sélecteur de fichiers du système n’est pas disponible
+The system save dialog is unavailable	Preview		La boîte d’enregistrement du système n’est pas disponible
+Could not open the file picker	Preview		Impossible d’ouvrir le sélecteur de fichiers
+Could not open the save dialog	Preview		Impossible d’ouvrir la boîte d’enregistrement
+Could not complete file selection	Preview		Impossible de terminer la sélection de fichiers
+Could not complete saving	Preview		Impossible de terminer l’enregistrement
+Highlight	Preview		Surligner
+Underline	Preview		Souligner
+Strike	Preview		Barrer
+Note	Preview		Note
+Pen	Preview		Stylo
+Box	Preview		Cadre
+Arrow	Preview		Flèche
+Callout	Preview		Légende
+Redact	Preview		Masquer
+Sign	Preview		Signer

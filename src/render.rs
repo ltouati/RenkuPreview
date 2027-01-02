@@ -1145,6 +1145,35 @@ mod tests {
     }
 
     #[test]
+    fn retina_2880x1800_image_downscales_within_2048px_gpui_atlas_limit() {
+        // Verify a 2880x1800 (Retina MacBook) PNG decodes safely and uploads to
+        // GPUI RenderImage well under the 2048px atlas edge cap (<= MAX_GPUI_ATLAS_DIM).
+        let img = image::RgbaImage::from_pixel(2880, 1800, image::Rgba([64, 128, 192, 255]));
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode 2880x1800 png");
+
+        let page = decode_raster_image(&png_bytes).expect("decode 2880x1800 png");
+        assert_eq!((page.width, page.height), (2400, 1500));
+
+        let gpu_img = page
+            .to_gpui_image(&ImageAdjustments::default(), 0, &[], 0)
+            .expect("downscaled RenderImage");
+        let sz = gpu_img.size(0);
+        assert!(
+            sz.width.0 <= 2048 && sz.height.0 <= 2048,
+            "RenderImage must fit within 2048px GPUI atlas limit, got {}x{}",
+            sz.width.0,
+            sz.height.0
+        );
+        assert_eq!((sz.width.0, sz.height.0), (MAX_GPUI_ATLAS_DIM as i32, 1000));
+    }
+
+    #[test]
     fn extracts_real_pdf_text_and_bookmarks_without_fabricating_outline() {
         let with_bm = Arc::new(build_test_pdf(
             &["Hello RenkuOS Manual", "Chapter Two Quantum Notes"],
