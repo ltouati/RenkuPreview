@@ -18,6 +18,10 @@ use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::{PixmapSettings, RenderCache, RenderSettings, render};
 use image::{ImageBuffer, Rgba};
+use renku_kit::fast_image::{
+    FastDecodeLimits, FastJpegOutcome, PixelOrder, fit_within_bounds, resize_4ch_bilinear,
+    swap_rb_4ch_in_place, try_decode_jpeg_fit,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Read;
@@ -28,6 +32,9 @@ use std::sync::Arc;
 
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_RASTER_DIM: u32 = 2400;
+/// Maximum pixel edge uploaded to GPUI's 2048x2048 polychrome atlas (leaving
+/// room for sidebar thumbnails and toolbar sprites, matching PDF view cap).
+pub const MAX_GPUI_ATLAS_DIM: u32 = 1600;
 
 #[derive(Debug, Clone)]
 pub struct RasterPage {
@@ -330,10 +337,16 @@ impl RasterPage {
             rotation_deg,
             false,
         );
-        // Convert RGBA -> BGRA for GPUI RenderImage
-        for px in page.rgba.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
+        if page.width > MAX_GPUI_ATLAS_DIM || page.height > MAX_GPUI_ATLAS_DIM {
+            let (dst_w, dst_h) =
+                fit_within_bounds(page.width, page.height, MAX_GPUI_ATLAS_DIM, MAX_GPUI_ATLAS_DIM);
+            page.rgba =
+                resize_4ch_bilinear(&page.rgba, page.width, page.height, dst_w, dst_h, false)?;
+            page.width = dst_w;
+            page.height = dst_h;
         }
+        // Convert RGBA -> BGRA for GPUI RenderImage using SIMD.
+        swap_rb_4ch_in_place(&mut page.rgba);
         let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(page.width, page.height, page.rgba)?;
         let frame = image::Frame::new(buf);
         Some(Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame])))
@@ -413,7 +426,12 @@ pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, Stri
     if meta.len() > max_bytes {
         return Err(format!("file exceeds {max_bytes} byte safety limit"));
     }
-    let mut bytes = Vec::with_capacity((meta.len().min(max_bytes)) as usize);
+    let mut bytes = Vec::new();
+    let reserve_len = usize::try_from(meta.len().min(max_bytes))
+        .map_err(|_| "file size exceeds address space".to_string())?;
+    bytes
+        .try_reserve_exact(reserve_len)
+        .map_err(|_| "out of memory reading file".to_string())?;
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("read failed: {e}"))?;
@@ -718,28 +736,104 @@ pub fn inspect_pdf(pdf_bytes: Arc<Vec<u8>>, max_pages: usize) -> Option<PdfInspe
 }
 
 pub fn decode_raster_image(bytes: &[u8]) -> Result<RasterPage, String> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| format!("image format guess failed: {e}"))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    let img = reader
-        .decode()
-        .map_err(|e| format!("image decode failed: {e}"))?;
-    let resized = if img.width() > MAX_RASTER_DIM || img.height() > MAX_RASTER_DIM {
-        img.thumbnail(MAX_RASTER_DIM, MAX_RASTER_DIM)
-    } else {
-        img
-    };
-    let rgba = resized.to_rgba8();
-    Ok(RasterPage {
-        width: rgba.width(),
-        height: rgba.height(),
-        rgba: rgba.into_raw(),
-    })
+    const MAX_SOURCE_DIM: u32 = 16_384;
+    const MAX_SOURCE_PIXELS: u64 = 33_554_432;
+    const MAX_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
+
+    catch_unwind(AssertUnwindSafe(move || -> Result<RasterPage, String> {
+        let fast_limits = FastDecodeLimits {
+            max_width: MAX_SOURCE_DIM,
+            max_height: MAX_SOURCE_DIM,
+            max_pixels: MAX_SOURCE_PIXELS,
+            max_alloc_bytes: MAX_ALLOC_BYTES,
+        };
+        match try_decode_jpeg_fit(
+            bytes,
+            MAX_RASTER_DIM,
+            MAX_RASTER_DIM,
+            PixelOrder::Rgba,
+            fast_limits,
+        ) {
+            FastJpegOutcome::Decoded(fast) => {
+                return Ok(RasterPage {
+                    width: fast.width,
+                    height: fast.height,
+                    rgba: fast.pixels,
+                });
+            }
+            FastJpegOutcome::RejectedLimit => {
+                return Err("image exceeds safety decode limits".to_string());
+            }
+            FastJpegOutcome::NotJpeg
+            | FastJpegOutcome::UnsupportedVariant
+            | FastJpegOutcome::DecodeError => {}
+        }
+
+        let make_limits = || {
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(MAX_SOURCE_DIM);
+            limits.max_image_height = Some(MAX_SOURCE_DIM);
+            limits.max_alloc = Some(MAX_ALLOC_BYTES);
+            limits
+        };
+        let mut dim_reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("image format guess failed: {e}"))?;
+        dim_reader.limits(make_limits());
+        let (dw, dh) = dim_reader
+            .into_dimensions()
+            .map_err(|e| format!("image header decode failed: {e}"))?;
+        if dw == 0
+            || dh == 0
+            || dw > MAX_SOURCE_DIM
+            || dh > MAX_SOURCE_DIM
+            || u64::from(dw).saturating_mul(u64::from(dh)) > MAX_SOURCE_PIXELS
+        {
+            return Err("image dimensions exceed safety limits".to_string());
+        }
+
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| format!("image format guess failed: {e}"))?;
+        reader.limits(make_limits());
+        let img = reader
+            .decode()
+            .map_err(|e| format!("image decode failed: {e}"))?;
+        let (sw, sh) = (img.width(), img.height());
+        if sw == 0 || sh == 0 {
+            return Err("empty image".to_string());
+        }
+        let (dst_w, dst_h) = fit_within_bounds(sw, sh, MAX_RASTER_DIM, MAX_RASTER_DIM);
+        let full_rgba_bytes = u64::from(sw)
+            .checked_mul(u64::from(sh))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| "image size overflow".to_string())?;
+        if !matches!(img, image::DynamicImage::ImageRgba8(_))
+            && full_rgba_bytes > MAX_ALLOC_BYTES
+            && (dst_w != sw || dst_h != sh)
+        {
+            let resized = img.thumbnail(MAX_RASTER_DIM, MAX_RASTER_DIM);
+            let rgba = resized.into_rgba8();
+            return Ok(RasterPage {
+                width: rgba.width(),
+                height: rgba.height(),
+                rgba: rgba.into_raw(),
+            });
+        }
+        let rgba = img.into_rgba8();
+        let pixels = if dst_w != sw || dst_h != sh {
+            resize_4ch_bilinear(rgba.as_raw(), sw, sh, dst_w, dst_h, false)
+                .ok_or_else(|| "image resize failed".to_string())?
+        } else {
+            rgba.into_raw()
+        };
+        Ok(RasterPage {
+            width: dst_w,
+            height: dst_h,
+            rgba: pixels,
+        })
+    }))
+    .unwrap_or_else(|_| Err("image decoder panicked".to_string()))
 }
 
 #[cfg(test)]
@@ -1002,6 +1096,52 @@ mod tests {
             .as_bytes(),
         );
         out
+    }
+
+    #[test]
+    fn decode_raster_image_fast_jpeg_and_transparent_png_downscale_cleanly() {
+        let mut img = image::RgbImage::new(2800, 1400);
+        for px in img.pixels_mut() {
+            *px = image::Rgb([220, 100, 40]);
+        }
+        let mut jpg = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut jpg), image::ImageFormat::Jpeg)
+            .expect("encode large jpeg");
+
+        let page = decode_raster_image(&jpg).expect("decode large jpeg");
+        assert_eq!((page.width, page.height), (MAX_RASTER_DIM, 1200));
+        assert_eq!(page.rgba.len(), (MAX_RASTER_DIM * 1200 * 4) as usize);
+        let px = &page.rgba[0..4];
+        assert!((px[0] as i16 - 220).abs() <= 6, "R wrong: {px:?}");
+        assert!((px[1] as i16 - 100).abs() <= 6, "G wrong: {px:?}");
+        assert!((px[2] as i16 - 40).abs() <= 6, "B wrong: {px:?}");
+        assert_eq!(px[3], 255);
+
+        // GPUI atlas upload must fit within MAX_GPUI_ATLAS_DIM (<= 1600px).
+        let gpu_img = page
+            .to_gpui_image(&ImageAdjustments::default(), 0, &[], 0)
+            .expect("atlas-safe RenderImage");
+        assert_eq!(gpu_img.size(0).width.0, MAX_GPUI_ATLAS_DIM as i32);
+        assert_eq!(gpu_img.size(0).height.0, 800);
+
+        // Transparent PNG retains alpha cleanly without dark fringe halos.
+        let mut png_img = image::RgbaImage::new(16, 16);
+        for (x, _y, px) in png_img.enumerate_pixels_mut() {
+            *px = if x < 8 {
+                image::Rgba([255, 255, 255, 255])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            };
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(png_img)
+            .write_to(&mut std::io::Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            .expect("encode transparent png");
+        let png_page = decode_raster_image(&png_bytes).expect("decode transparent png");
+        assert_eq!((png_page.width, png_page.height), (16, 16));
+        assert_eq!(&png_page.rgba[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&png_page.rgba[15 * 4..16 * 4], &[0, 0, 0, 0]);
     }
 
     #[test]
